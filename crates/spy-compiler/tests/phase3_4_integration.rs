@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use spy_codegen::CodegenError;
 use spy_compiler::{
     build_file, check_file, inspect_environment, parse_and_translate, parse_file, run_file,
-    BuildOptions, CompilerError,
+    BuildOptions,
 };
 use spy_parser::{BindingKind, PyAccessOp, PyExpr, PyExprStyle, StmtAst, TopLevelItem};
 
@@ -112,14 +111,12 @@ fn phase4_parses_mixed_syntax_example_into_full_ast() {
                 && o.ops.iter().any(|op| matches!(op, PyAccessOp::Slice { .. })))
     }));
 
-    // Codegen should report a structured Phase 5 lowering diagnostic rather than forwarding invalid Rust
-    let err = parse_and_translate(&example).expect_err("Phase 4 syntax requires Phase 5 codegen");
-    match err {
-        CompilerError::Codegen(CodegenError::UnsupportedPhase4Syntax { kind, .. }) => {
-            assert_eq!(kind, "Python object expression");
-        }
-        other => panic!("expected UnsupportedPhase4Syntax, got {other:?}"),
-    }
+    // Phase 5 codegen lowers the mixed AST cleanly and populates a source map
+    let (_, generated) = parse_and_translate(&example)
+        .expect("Phase 5 codegen should translate examples/mixed_syntax.rs cleanly");
+    assert!(generated.requires_python_runtime);
+    assert_eq!(generated.lowered_expr_count, 8);
+    assert!(!generated.source_map.mappings.is_empty());
 
     // Verify doctor environment detects host Rust/C/Python toolchains cleanly
     let env = inspect_environment();

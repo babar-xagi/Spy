@@ -1,5 +1,9 @@
-// Phase 4 — Custom SPY Parser showcase (mixed Rust + Python-style syntax).
-// Inspect the generated mixed AST with: `spy ast examples/mixed_syntax.rs`
+// Phase 4–5 — Mixed Rust + Python-style syntax showcase (Pandas + NumPy + JSON + Rust).
+// Inspect the AST:            `spy ast examples/mixed_syntax.rs`
+// Inspect generated Rust:     `spy emit examples/mixed_syntax.rs`
+// Inspect source map:         `spy emit --source-map examples/mixed_syntax.rs`
+// Type-check without running: `spy check examples/mixed_syntax.rs`
+// Run (requires pandas/numpy):`spy run examples/mixed_syntax.rs`
 
 use python::pandas as pd;
 use python::numpy as np;

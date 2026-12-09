@@ -14,8 +14,10 @@ SPY (**Super Python**) is a Rust-based compiler frontend and runtime toolchain t
 | **Phase 1** | 🐍 Python Runtime Integration | ✅ Done | Embedded CPython via `pyo3` (`0.30.1`), `SpyRuntime` lifecycle & GIL attach/detach, module imports, function/method calls, class instantiation, rich Python tracebacks |
 | **Phase 2** | 📦 Python Import Syntax | ✅ Done | `use python::...;` syntax (`as` aliases, nested paths, `{...}` groups), module caching, actionable `ImportError` hints, auto `PYO3_PYTHON` & Unix `rpath` |
 | **Phase 3** | 🧩 Python Object System & Optimizations | ✅ Done | Full `SpyObject` API (attributes, indexing, slicing, `navigate`, conversions), `SpyResultExt` fluent chaining, `py_dict!`/`py_list!` macros, lock-free `PyOnceLock` `LazyPyModule`, `SpyCallable`, `SpySession` |
-| **Phase 4** | 🔍 Custom SPY Parser (Mixed AST) | ✅ Done | Zero-copy `logos` lexer, recursive-descent mixed Rust/Python AST (`ProgramAst`), lexical scope tracking (`PythonModule` / `PythonObject` / `Rust`), Python dict `{...}` & list `[...]` literals, chained object/slice/kwarg expressions, caret syntax diagnostics, `spy ast` CLI |
-| **Phase 5** | 🧬 SPY Code Generator | 🔜 Next | Lower Phase 4 Python dict/list/object AST expressions directly into `spy_runtime` Rust code & source maps |
+| **Phase 4** | 🔍 Custom SPY Parser (Mixed AST) | ✅ Done | Zero-copy `logos` lexer, recursive-descent mixed Rust/Python AST (`ProgramAst`), lexical scope tracking (`PythonModule` / `PythonObject` / `Rust`), Python dict `{...}` & list `[...]` literals, chained object/slice/kwarg expressions, item/attr assignment, caret syntax diagnostics, `spy ast` CLI |
+| **Phase 5** | 🧬 SPY Code Generator & Source Maps | ✅ Done | Translates full mixed Rust/Python AST into single-GIL `SpySession` Rust code, borrow-safe `SpyToPy` references, heterogeneous kwargs, `[::-1]` slices, item/attr mutation, typed `let x: T = ...` extraction, `?` / `SpyResult<T>` / source-located `unwrap_or_exit`, 1:1 line alignment, `SourceMap` stderr rewriting, and `spy emit --source-map` |
+| **Phase 6** | 🔁 Rust ↔ Python Interoperability | ✅ Done | Two-way conversions (`i32`/`i64`, `f32`/`f64`, `bool`, `String`, `Vec<T>`, `HashMap`/`BTreeMap`, `HashSet`/`BTreeSet`, `Option<T>`, tuples, `SpyBytes`, `SpyObject`), `impl_spy_record!` custom structs, tuple destructuring, typed Rust function returns, `for ... in <py_iterable>`, `py_tuple!`, `ConversionError` diagnostics, lock-order-safe multi-threaded GIL/cache |
+| **Phase 7** | 🌍 Python Ecosystem Compatibility | 🔜 Next | Third-party native extension compatibility matrix (NumPy, Pandas, Matplotlib, Scikit-learn, PyTorch), venv/version testing |
 
 See [docs/README.md](docs/README.md) for the full user cookbook & learner guide, [roadmap.md](roadmap.md) for the complete 13-phase plan, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for compiler internals.
 
@@ -29,7 +31,8 @@ New to SPY? Start with the learner cookbook inside [`docs/`](docs/README.md):
 - 📦 [**Python Imports Guide**](docs/PYTHON_IMPORTS.md) — `use python::...;` forms, `spy emit` lowering, `PyOnceLock` caching, inline `eval_module_code`
 - 🧩 [**Object System Cookbook**](docs/OBJECT_SYSTEM_COOKBOOK.md) — `SpyObject`, `py_dict!`, `py_list!`, slicing, `navigate`, fluent `SpyResultExt` chaining, exceptions
 - ⚡ [**Performance & GIL Cookbook**](docs/PERFORMANCE_COOKBOOK.md) — `LazyPyModule` vs `SpyCallable` vs `SpySession`, `detach`, verified speedups
-- 🔍 [**Mixed Syntax & Parser Guide**](docs/SYNTAX_AND_PARSER.md) — Phase 4 mixed Rust/Python AST, scope tracking, `spy ast`, caret syntax errors
+- 🔍 [**Mixed Syntax, Parser & Codegen Guide**](docs/SYNTAX_AND_PARSER.md) — Phases 4–5 mixed Rust/Python AST, single-GIL codegen, typed extraction, `spy ast`, `spy emit --source-map`
+- 🔁 [**Rust ↔ Python Interop Cookbook**](docs/INTEROP_COOKBOOK.md) — Phase 6 complete type conversion matrix, `SpyBytes`, `impl_spy_record!` structs, tuple unpacking, `for ... in <py_iterable>`, typed fn returns
 - 💻 [**CLI & Environment Reference**](docs/CLI_REFERENCE.md) — Every command, flag, env var, and troubleshooting table
 
 ---
@@ -60,8 +63,8 @@ Spy/
 │   ├── spy-cli/        # 💻 `spy` CLI binary (run, build, check, doctor, tokens, ast, emit)
 │   ├── spy-compiler/   # ⚙️ Toolchain detection & rustc/Cargo orchestration
 │   ├── spy-parser/     # 🔍 Zero-copy `logos` lexer & Phase 4 mixed Rust/Python AST parser
-│   ├── spy-codegen/    # 🧬 Static `LazyPyModule` lowering & Phase 5 syntax guard
-│   └── spy-runtime/    # 🐍 Embedded CPython + PyO3 runtime (`SpyObject`, `SpyCallable`, `SpySession`, `py_dict!`)
+│   ├── spy-codegen/    # 🧬 Phase 5 AST-to-Rust single-GIL lowering, `LazyPyModule`, & `SourceMap`
+│   └── spy-runtime/    # 🐍 Embedded CPython + PyO3 runtime (`SpyObject`, `SpyCallable`, `SpySession`, `SpyToPy`, `py_dict!`)
 ├── benchmark/
 │   ├── benchmark.md    # 📈 Performance, memory, build & chart report
 │   ├── run_benchmarks.py
@@ -72,14 +75,17 @@ Spy/
 │   ├── PYTHON_IMPORTS.md         # 📦 `use python::...` syntax & lowering
 │   ├── OBJECT_SYSTEM_COOKBOOK.md # 🧩 Phase 3 `SpyObject`, macros, & exceptions
 │   ├── PERFORMANCE_COOKBOOK.md   # ⚡ GIL batching, `SpyCallable`, & `SpySession`
-│   ├── SYNTAX_AND_PARSER.md      # 🔍 Phase 4 mixed Rust/Python AST parser
+│   ├── SYNTAX_AND_PARSER.md      # 🔍 Phases 4–5 mixed Rust/Python AST, codegen, & source maps
+│   ├── INTEROP_COOKBOOK.md       # 🔁 Phase 6 two-way Rust <-> Python data interop & structs
 │   ├── CLI_REFERENCE.md          # 💻 All `spy` CLI commands & env vars
 │   └── ARCHITECTURE.md           # 🏛️ Pipeline & crate design
 ├── examples/
 │   ├── hello.rs          # 👋 Phase 0 pure Rust example
 │   ├── python_imports.rs # 🐍 Phases 1–2 Python imports + native Rust
 │   ├── python_objects.rs # 🧩 Phase 3 Python object system (`py_dict!`, chaining, slicing, exceptions)
-│   └── mixed_syntax.rs   # 🔍 Phase 4 mixed Rust + Python AST showcase (`spy ast`)
+│   ├── mixed_syntax.rs        # 🔍 Phases 4–5 Pandas + NumPy + JSON + Rust showcase (`spy ast` / `spy check`)
+│   ├── mixed_app.rs           # 🧬 Phase 5 runnable stdlib mixed Rust + Python-style syntax app (`spy run`)
+│   └── rust_python_interop.rs # 🔁 Phase 6 two-way Rust <-> Python interop, structs, bytes, & loops (`spy run`)
 └── roadmap.md            # 🗺️ Full development roadmap
 ```
 
@@ -98,7 +104,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 cargo run --offline -p spy-cli -- doctor --probe
 ```
 
-### ▶️ Run Examples (Phases 0–3)
+### ▶️ Run Examples (Phases 0–5)
 ```bash
 # Phase 0 — pure Rust
 cargo run --offline -p spy-cli -- run examples/hello.rs -- --phase 0
@@ -108,21 +114,28 @@ cargo run --offline -p spy-cli -- run examples/python_imports.rs
 
 # Phase 3 — Python object system (`py_dict!`, fluent chaining, slicing, exceptions)
 cargo run --offline -p spy-cli -- run examples/python_objects.rs
+
+# Phase 5 — True mixed Rust + Python-style syntax (dicts, lists, slices, kwargs, typed extraction)
+cargo run --offline -p spy-cli -- run examples/mixed_app.rs
+
+# Phase 6 — Two-way Rust <-> Python interop (Vec, HashMap, Option, tuples, SpyBytes, custom structs, for-in)
+cargo run --offline -p spy-cli -- run examples/rust_python_interop.rs
 ```
 
-### 🔍 Inspect Phase 4 Mixed Rust + Python AST
+### 🔍 Inspect Mixed AST, Generated Rust, & Source Maps (Phases 4–5)
 ```bash
-# Parse Pandas/NumPy/JSON Python dict, list, slice, and kwarg syntax alongside Rust
+# Parse, inspect source map, and type-check Pandas/NumPy/JSON mixed syntax
 cargo run --offline -p spy-cli -- ast examples/mixed_syntax.rs
-cargo run --offline -p spy-cli -- tokens examples/mixed_syntax.rs
+cargo run --offline -p spy-cli -- emit --source-map examples/mixed_syntax.rs
+cargo run --offline -p spy-cli -- check examples/mixed_syntax.rs
 ```
 
 ### 🛠️ Check, Emit, & Build Standalone Binaries
 ```bash
-cargo run --offline -p spy-cli -- emit examples/python_objects.rs
-cargo run --offline -p spy-cli -- check examples/python_objects.rs
-cargo run --offline -p spy-cli -- build examples/python_objects.rs --release -o ./python_objects
-./python_objects
+cargo run --offline -p spy-cli -- emit examples/mixed_app.rs
+cargo run --offline -p spy-cli -- check examples/mixed_app.rs
+cargo run --offline -p spy-cli -- build examples/mixed_app.rs --release -o ./mixed_app
+./mixed_app
 ```
 
 ### 🧪 Run Tests, Clippy, & Benchmarks

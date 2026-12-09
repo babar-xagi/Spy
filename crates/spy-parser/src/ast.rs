@@ -146,6 +146,7 @@ pub struct FunctionAst {
     pub name: String,
     pub is_pub: bool,
     pub params_span: Span,
+    pub return_type: Option<String>,
     pub body_span: Span,
     pub body_open_brace: usize,
     pub statements: Vec<StmtAst>,
@@ -197,6 +198,7 @@ pub struct LetStmtAst {
     pub type_annotation: Option<String>,
     pub binding_kind: BindingKind,
     pub init_python: Option<PyExpr>,
+    pub embedded_python: Vec<PyExpr>,
     pub init_span: Option<Span>,
     pub span: Span,
 }
@@ -206,6 +208,12 @@ pub struct LetStmtAst {
 pub enum StmtAst {
     PythonImport(PythonImportStatement),
     Let(LetStmtAst),
+    PythonAssign {
+        target: PyObjectExpr,
+        value: PyExpr,
+        has_semi: bool,
+        span: Span,
+    },
     PythonExpr {
         expr: PyExpr,
         has_semi: bool,
@@ -219,14 +227,17 @@ pub enum StmtAst {
     Block {
         kind: BlockKind,
         span: Span,
+        header_python: Vec<PyExpr>,
         statements: Vec<StmtAst>,
     },
     Return {
         python_expr: Option<PyExpr>,
+        embedded_python: Vec<PyExpr>,
         span: Span,
     },
     RustStmt {
         span: Span,
+        embedded_python: Vec<PyExpr>,
     },
 }
 
@@ -438,6 +449,14 @@ impl ParsedProgram {
         &self.source[span.start..span.end]
     }
 
+    /// Returns `true` if the token immediately following `span` is Rust's `?` try operator.
+    pub fn has_trailing_try(&self, span: Span) -> bool {
+        let idx = self.tokens.partition_point(|tok| tok.span.start < span.end);
+        self.tokens
+            .get(idx)
+            .is_some_and(|tok| tok.kind == crate::TokenKind::Question)
+    }
+
     /// Renders a human-readable tree view of the parsed AST for `spy ast`.
     pub fn format_ast(&self) -> String {
         let mut out = String::new();
@@ -521,6 +540,20 @@ fn format_stmt(out: &mut String, prog: &ParsedProgram, stmt: &StmtAst, indent: u
             if let Some(py) = &let_stmt.init_python {
                 format_py_expr(out, prog, py, indent + 2);
             }
+            for py in &let_stmt.embedded_python {
+                format_py_expr(out, prog, py, indent + 2);
+            }
+        }
+        StmtAst::PythonAssign {
+            target,
+            value,
+            span,
+            ..
+        } => {
+            out.push_str(&format!("{pad}PythonAssign @ {}\n", prog.location_of(*span)));
+            format_py_expr(out, prog, &PyExpr::ObjectExpr(target.clone()), indent + 2);
+            out.push_str(&format!("{pad}  =\n"));
+            format_py_expr(out, prog, value, indent + 2);
         }
         StmtAst::PythonExpr { expr, span, .. } => {
             out.push_str(&format!("{pad}PythonExprStmt @ {}\n", prog.location_of(*span)));
@@ -542,6 +575,7 @@ fn format_stmt(out: &mut String, prog: &ParsedProgram, stmt: &StmtAst, indent: u
         StmtAst::Block {
             kind,
             span,
+            header_python,
             statements,
         } => {
             out.push_str(&format!(
@@ -549,22 +583,38 @@ fn format_stmt(out: &mut String, prog: &ParsedProgram, stmt: &StmtAst, indent: u
                 kind.label(),
                 prog.location_of(*span)
             ));
+            for py in header_python {
+                format_py_expr(out, prog, py, indent + 2);
+            }
             for inner in statements {
                 format_stmt(out, prog, inner, indent + 2);
             }
         }
-        StmtAst::Return { python_expr, span } => {
+        StmtAst::Return {
+            python_expr,
+            embedded_python,
+            span,
+        } => {
             out.push_str(&format!("{pad}Return @ {}\n", prog.location_of(*span)));
             if let Some(py) = python_expr {
                 format_py_expr(out, prog, py, indent + 2);
             }
+            for py in embedded_python {
+                format_py_expr(out, prog, py, indent + 2);
+            }
         }
-        StmtAst::RustStmt { span } => {
+        StmtAst::RustStmt {
+            span,
+            embedded_python,
+        } => {
             let snippet = prog.slice(*span).lines().next().unwrap_or("").trim();
             out.push_str(&format!(
                 "{pad}RustStmt @ {}: {snippet}\n",
                 prog.location_of(*span)
             ));
+            for py in embedded_python {
+                format_py_expr(out, prog, py, indent + 2);
+            }
         }
     }
 }

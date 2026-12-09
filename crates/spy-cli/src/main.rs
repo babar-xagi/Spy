@@ -76,10 +76,13 @@ enum Commands {
         /// Path to the .rs source file
         file: PathBuf,
     },
-    /// Emit generated Rust source for a .rs SPY file without compiling
+    /// Emit generated Rust source (or source map) for a .rs SPY file without compiling
     Emit {
         /// Path to the .rs source file
         file: PathBuf,
+        /// Print the Phase 5 SPY source map table instead of generated Rust source
+        #[arg(long)]
+        source_map: bool,
     },
 }
 
@@ -136,11 +139,20 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Check { file, edition } => {
             let artifact = check_file(&file, edition.as_deref())?;
             if artifact.requires_python_runtime {
-                println!(
-                    "ok: `{}` passed SPY check ({} Python import(s))",
-                    file.display(),
-                    artifact.python_imports.len()
-                );
+                if artifact.lowered_expr_count > 0 {
+                    println!(
+                        "ok: `{}` passed SPY check ({} Python import(s), {} lowered Python expr(s))",
+                        file.display(),
+                        artifact.python_imports.len(),
+                        artifact.lowered_expr_count
+                    );
+                } else {
+                    println!(
+                        "ok: `{}` passed SPY check ({} Python import(s))",
+                        file.display(),
+                        artifact.python_imports.len()
+                    );
+                }
             } else {
                 println!("ok: `{}` passed SPY check", file.display());
             }
@@ -203,9 +215,13 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             print!("{}", parsed.format_ast());
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Emit { file } => {
+        Commands::Emit { file, source_map } => {
             let (_, generated) = parse_and_translate(&file)?;
-            print!("{}", generated.rust_source);
+            if source_map {
+                print!("{}", generated.source_map.format_table());
+            } else {
+                print!("{}", generated.rust_source);
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

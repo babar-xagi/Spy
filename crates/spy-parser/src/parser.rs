@@ -25,6 +25,83 @@ const RUNTIME_BRIDGE_METHODS: &[&str] = &[
     "name",
 ];
 
+/// Rust bridge methods exposed directly on `spy_runtime::SpyObject` (Phases 3–6).
+const SPY_OBJECT_BRIDGE_METHODS: &[&str] = &[
+    "as_py",
+    "into_callable",
+    "is_none",
+    "is_truthy",
+    "as_bool",
+    "as_i32",
+    "as_i64",
+    "as_u64",
+    "as_usize",
+    "as_f32",
+    "as_f64",
+    "as_string",
+    "as_option",
+    "to_vec",
+    "to_bytes",
+    "to_hashmap",
+    "to_btreemap",
+    "to_hashset",
+    "to_btreeset",
+    "to_tuple2",
+    "to_tuple3",
+    "iter_objects",
+    "get_attr",
+    "set_attr",
+    "has_attr",
+    "call_method",
+    "call_method0",
+    "method_kw",
+    "call_obj",
+    "call_kw",
+    "get_item",
+    "at",
+    "at_as",
+    "set_item",
+    "del_item",
+    "navigate",
+    "eq_py",
+    "type_name",
+    "repr",
+    "str_value",
+    "clone",
+];
+
+/// Unambiguously Rust-only `SpyObject` methods that terminate a Python postfix chain
+/// so users can write `df["B"].max().as_i64()?` or `arr[0:2].to_vec::<i64>()?`.
+const SPY_OBJECT_CHAIN_BREAK_METHODS: &[&str] = &[
+    "as_py",
+    "into_callable",
+    "is_none",
+    "is_truthy",
+    "as_bool",
+    "as_i32",
+    "as_i64",
+    "as_u64",
+    "as_usize",
+    "as_f32",
+    "as_f64",
+    "as_string",
+    "as_option",
+    "to_vec",
+    "to_bytes",
+    "to_hashmap",
+    "to_btreemap",
+    "to_hashset",
+    "to_btreeset",
+    "to_tuple2",
+    "to_tuple3",
+    "iter_objects",
+    "eq_py",
+    "type_name",
+    "repr",
+    "str_value",
+    "clone",
+];
+
 /// Parses a SPY `.rs` source file into zero-copy tokens, `use python::...` declarations,
 /// and a full mixed Rust + Python Phase 4 AST.
 pub fn parse_source(source: &str) -> Result<ParsedProgram, ParseError> {
@@ -330,8 +407,29 @@ impl<'a> SpyParser<'a> {
             return Err(self.syntax_err(off, format!("expected `(` after `fn {name}`")));
         };
         let params_start = lparen.span.start;
-        let param_names = self.collect_fn_param_names();
+        let params = self.collect_fn_params();
         let params_end = self.tokens[self.pos.saturating_sub(1)].span.end;
+
+        // Capture optional `-> ReturnType` before `{` / `where` / `;`
+        let mut return_type = None;
+        if self.peek().map(|t| t.kind) == Some(TokenKind::Arrow) {
+            self.pos += 1;
+            let ret_start = self.peek().map(|t| t.span.start).unwrap_or(params_end);
+            let mut ret_end = ret_start;
+            while let Some(tok) = self.peek() {
+                if matches!(
+                    tok.kind,
+                    TokenKind::LBrace | TokenKind::KwWhere | TokenKind::Semi
+                ) {
+                    break;
+                }
+                self.advance_balanced_one();
+                ret_end = self.tokens[self.pos.saturating_sub(1)].span.end;
+            }
+            if ret_end > ret_start {
+                return_type = Some(self.source[ret_start..ret_end].trim().to_owned());
+            }
+        }
 
         // Advance to function body `{` (or `;` for trait/extern declarations)
         while let Some(tok) = self.peek() {
@@ -344,6 +442,7 @@ impl<'a> SpyParser<'a> {
                         name,
                         is_pub,
                         params_span: Span::new(params_start, params_end),
+                        return_type,
                         body_span: Span::new(end, end),
                         body_open_brace: end,
                         statements: Vec::new(),
@@ -369,8 +468,8 @@ impl<'a> SpyParser<'a> {
         }
 
         self.scopes.push();
-        for param in param_names {
-            self.scopes.insert(param, BindingKind::Rust);
+        for (param, kind) in params {
+            self.scopes.insert(param, kind);
         }
         let (statements, body_span) = self.parse_block_body()?;
         self.scopes.pop();
@@ -379,6 +478,7 @@ impl<'a> SpyParser<'a> {
             name,
             is_pub,
             params_span: Span::new(params_start, params_end),
+            return_type,
             body_span,
             body_open_brace: open_brace.span.end,
             statements,
@@ -386,14 +486,16 @@ impl<'a> SpyParser<'a> {
         })
     }
 
-    fn collect_fn_param_names(&mut self) -> Vec<String> {
-        let mut names = Vec::new();
+    fn collect_fn_params(&mut self) -> Vec<(String, BindingKind)> {
+        let mut params = Vec::new();
         if self.peek().map(|t| t.kind) != Some(TokenKind::LParen) {
-            return names;
+            return params;
         }
         self.pos += 1;
         let mut depth = 1usize;
         let mut expect_param = true;
+        let mut current_name: Option<String> = None;
+        let mut current_is_spy_obj = false;
         while let Some(tok) = self.peek() {
             match tok.kind {
                 TokenKind::LParen => {
@@ -404,10 +506,27 @@ impl<'a> SpyParser<'a> {
                     depth -= 1;
                     self.pos += 1;
                     if depth == 0 {
+                        if let Some(name) = current_name.take() {
+                            let kind = if current_is_spy_obj {
+                                BindingKind::PythonObject
+                            } else {
+                                BindingKind::Rust
+                            };
+                            params.push((name, kind));
+                        }
                         break;
                     }
                 }
                 TokenKind::Comma if depth == 1 => {
+                    if let Some(name) = current_name.take() {
+                        let kind = if current_is_spy_obj {
+                            BindingKind::PythonObject
+                        } else {
+                            BindingKind::Rust
+                        };
+                        params.push((name, kind));
+                    }
+                    current_is_spy_obj = false;
                     expect_param = true;
                     self.pos += 1;
                 }
@@ -417,9 +536,15 @@ impl<'a> SpyParser<'a> {
                 TokenKind::Ident if depth == 1 && expect_param => {
                     let word = self.lexeme(tok);
                     if word != "self" {
-                        names.push(word.to_owned());
+                        current_name = Some(word.to_owned());
                     }
                     expect_param = false;
+                    self.pos += 1;
+                }
+                TokenKind::Ident if !expect_param => {
+                    if self.lexeme(tok) == "SpyObject" {
+                        current_is_spy_obj = true;
+                    }
                     self.pos += 1;
                 }
                 _ => {
@@ -427,7 +552,7 @@ impl<'a> SpyParser<'a> {
                 }
             }
         }
-        names
+        params
     }
 
     fn parse_block_body(&mut self) -> Result<(Vec<StmtAst>, Span), ParseError> {
@@ -476,6 +601,7 @@ impl<'a> SpyParser<'a> {
             let end = self.skip_until_semi();
             return Ok(StmtAst::RustStmt {
                 span: Span::new(tok.span.start, end),
+                embedded_python: Vec::new(),
             });
         }
 
@@ -521,6 +647,7 @@ impl<'a> SpyParser<'a> {
             return Ok(StmtAst::Block {
                 kind: BlockKind::Plain,
                 span,
+                header_python: Vec::new(),
                 statements,
             });
         }
@@ -532,10 +659,76 @@ impl<'a> SpyParser<'a> {
         }
 
         // Standalone Python expression statement (`pd.show();`, `df["B"].max()`)
+        // or Python item/attribute assignment (`d["c"] = [7, 8, 9];`, `obj.x = 42;`).
         if self.starts_python_expr(self.pos) {
             let expr = self.parse_python_root_expr()?;
+
+            if let PyExpr::ObjectExpr(ref target) = expr
+                && target.style == PyExprStyle::PythonSyntax
+                && matches!(
+                    target.ops.last(),
+                    Some(PyAccessOp::Index { .. } | PyAccessOp::Attr { .. })
+                )
+                && self.peek().map(|t| t.kind) == Some(TokenKind::Eq)
+            {
+                let target_obj = target.clone();
+                self.pos += 1; // consume `=`
+                let value = self.parse_py_value_expr(&[TokenKind::Semi, TokenKind::RBrace])?;
+                let mut end = value.span().end;
+                if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
+                    end = self.peek().unwrap().span.end;
+                    self.pos += 1;
+                }
+                let has_semi = self.consume_optional_semi();
+                if has_semi {
+                    end = self.tokens[self.pos - 1].span.end;
+                }
+                let assign_span = Span::new(tok.span.start, end);
+                collect_dicts_and_lists(
+                    &expr,
+                    &mut self.ast.python_dicts,
+                    &mut self.ast.python_lists,
+                );
+                collect_dicts_and_lists(
+                    &value,
+                    &mut self.ast.python_dicts,
+                    &mut self.ast.python_lists,
+                );
+                let snippet = self.source[assign_span.start..assign_span.end]
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                self.ast.phase4_syntax_nodes.push(Phase4SyntaxNode {
+                    kind: "Python assignment",
+                    snippet,
+                    span: assign_span,
+                });
+                return Ok(StmtAst::PythonAssign {
+                    target: target_obj,
+                    value,
+                    has_semi,
+                    span: assign_span,
+                });
+            }
+
             if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
                 self.pos += 1;
+            }
+            if !matches!(
+                self.peek().map(|t| t.kind),
+                Some(TokenKind::Semi | TokenKind::RBrace) | None
+            ) {
+                self.record_python_expr(&expr);
+                let (mut trailing, end) = self.scan_rust_stmt_for_python()?;
+                let mut embedded = Vec::with_capacity(1 + trailing.len());
+                embedded.push(expr);
+                embedded.append(&mut trailing);
+                return Ok(StmtAst::RustStmt {
+                    span: Span::new(tok.span.start, end),
+                    embedded_python: embedded,
+                });
             }
             let end_before_semi = expr.span().end;
             let has_semi = self.consume_optional_semi();
@@ -552,10 +745,11 @@ impl<'a> SpyParser<'a> {
             });
         }
 
-        // Generic Rust statement
-        let end = self.skip_rust_statement();
+        // Generic Rust statement (also scans for embedded Python expressions like `x = math.sqrt(9.0).as_f64()?;`)
+        let (embedded_python, end) = self.scan_rust_stmt_for_python()?;
         Ok(StmtAst::RustStmt {
             span: Span::new(tok.span.start, end),
+            embedded_python,
         })
     }
 
@@ -623,6 +817,7 @@ impl<'a> SpyParser<'a> {
                 type_annotation,
                 binding_kind: BindingKind::Rust,
                 init_python: None,
+                embedded_python: Vec::new(),
                 init_span: None,
                 span: Span::new(start, end),
             }));
@@ -635,9 +830,10 @@ impl<'a> SpyParser<'a> {
             if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
                 self.pos += 1;
             }
-            // If trailing Rust tokens exist before `;` (e.g., `+ 1` or `.unwrap()`), consume them.
+            // If trailing Rust tokens exist before `;` (e.g., `.as_i64()? + 1`), consume & scan them.
             let mut end = py_expr.span().end;
             let mut has_trailing_rust = false;
+            let mut embedded_python = Vec::new();
             while let Some(t) = self.peek() {
                 if t.kind == TokenKind::Semi {
                     end = t.span.end;
@@ -648,19 +844,27 @@ impl<'a> SpyParser<'a> {
                     break;
                 }
                 has_trailing_rust = true;
-                self.advance_balanced_one();
-                end = self.tokens[self.pos.saturating_sub(1)].span.end;
+                if self.starts_python_expr(self.pos) {
+                    let inner = self.parse_python_root_expr()?;
+                    end = inner.span().end;
+                    self.record_python_expr(&inner);
+                    embedded_python.push(inner);
+                } else {
+                    self.advance_balanced_one();
+                    end = self.tokens[self.pos.saturating_sub(1)].span.end;
+                }
             }
 
             let is_py_syntax = py_expr.uses_phase4_syntax();
-            let binding_kind = if is_py_syntax && !has_trailing_rust {
+            let extracts_to_rust = type_annotation
+                .as_deref()
+                .is_some_and(|ty| !is_spy_object_type_annotation(ty));
+            let binding_kind = if is_py_syntax && !has_trailing_rust && !extracts_to_rust {
                 BindingKind::PythonObject
             } else {
                 BindingKind::Rust
             };
-            if is_simple_ident(&name) {
-                self.scopes.insert(name.clone(), binding_kind);
-            }
+            self.register_let_pattern_bindings(&name, binding_kind);
             self.record_python_expr(&py_expr);
 
             return Ok(StmtAst::Let(LetStmtAst {
@@ -670,21 +874,95 @@ impl<'a> SpyParser<'a> {
                 binding_kind,
                 init_span: Some(py_expr.span()),
                 init_python: Some(py_expr),
+                embedded_python,
                 span: Span::new(start, end),
             }));
         }
 
-        // Standard Rust initializer expression
-        let end = self.skip_rust_statement();
-        if is_simple_ident(&name) {
-            self.scopes.insert(name.clone(), BindingKind::Rust);
+        // Check bare `PythonObject` variable initializer:
+        // - `let max_i64: i64 = maximum;` or `let (k, v): (String, i64) = pair;` -> typed extraction
+        // - `let (k, v) = pair;` -> tuple unpack into `(SpyObject, SpyObject)`
+        // - `let alias = df;` -> plain alias propagating `BindingKind::PythonObject`
+        let bare_py_var_tok = self.peek().filter(|t| {
+            t.kind == TokenKind::Ident
+                && self.scopes.lookup(self.lexeme(*t)) == Some(BindingKind::PythonObject)
+                && matches!(
+                    self.peek_at(1).map(|n| n.kind),
+                    Some(TokenKind::Semi)
+                        | Some(TokenKind::Question)
+                            if self.peek_at(1).map(|n| n.kind) == Some(TokenKind::Semi)
+                                || self.peek_at(2).map(|n| n.kind) == Some(TokenKind::Semi)
+                )
+        });
+        let extracts_to_rust = type_annotation
+            .as_deref()
+            .is_some_and(|ty| !is_spy_object_type_annotation(ty));
+        let is_tuple_pat = extract_tuple_pattern_idents(&name).is_some();
+
+        if let Some(var_tok) = bare_py_var_tok
+            && (extracts_to_rust || (type_annotation.is_none() && is_tuple_pat))
+        {
+            let var_name = self.lexeme(var_tok).to_owned();
+            let ident_expr = PyExpr::Ident {
+                name: var_name,
+                origin: PyIdentOrigin::PythonVariable,
+                span: var_tok.span,
+            };
+            self.pos += 1; // consume ident
+            if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
+                self.pos += 1;
+            }
+            let end = if self.peek().map(|t| t.kind) == Some(TokenKind::Semi) {
+                let s = self.peek().unwrap().span.end;
+                self.pos += 1;
+                s
+            } else {
+                var_tok.span.end
+            };
+
+            let binding_kind = if extracts_to_rust {
+                BindingKind::Rust
+            } else {
+                BindingKind::PythonObject
+            };
+            self.register_let_pattern_bindings(&name, binding_kind);
+            self.ast.python_exprs.push(ident_expr.clone());
+            self.ast.phase4_syntax_nodes.push(Phase4SyntaxNode {
+                kind: "Python value conversion",
+                snippet: self.lexeme(var_tok).to_owned(),
+                span: var_tok.span,
+            });
+
+            return Ok(StmtAst::Let(LetStmtAst {
+                name,
+                mutable,
+                type_annotation,
+                binding_kind,
+                init_span: Some(var_tok.span),
+                init_python: Some(ident_expr),
+                embedded_python: Vec::new(),
+                span: Span::new(start, end),
+            }));
         }
+
+        // Check simple re-binding of an existing `PythonObject` (`let alias = df;`)
+        let rhs_is_py_alias = bare_py_var_tok.is_some();
+
+        // Standard Rust initializer expression (also scans for embedded Python expressions)
+        let (embedded_python, end) = self.scan_rust_stmt_for_python()?;
+        let binding_kind = if rhs_is_py_alias && !extracts_to_rust {
+            BindingKind::PythonObject
+        } else {
+            BindingKind::Rust
+        };
+        self.register_let_pattern_bindings(&name, binding_kind);
         Ok(StmtAst::Let(LetStmtAst {
             name,
             mutable,
             type_annotation,
-            binding_kind: BindingKind::Rust,
+            binding_kind,
             init_python: None,
+            embedded_python,
             init_span: Some(Span::new(rhs_start, end.saturating_sub(1).max(rhs_start))),
             span: Span::new(start, end),
         }))
@@ -698,6 +976,7 @@ impl<'a> SpyParser<'a> {
             self.pos += 1;
             return Ok(StmtAst::Return {
                 python_expr: None,
+                embedded_python: Vec::new(),
                 span: Span::new(start, end),
             });
         }
@@ -705,6 +984,21 @@ impl<'a> SpyParser<'a> {
             let expr = self.parse_python_root_expr()?;
             if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
                 self.pos += 1;
+            }
+            if !matches!(
+                self.peek().map(|t| t.kind),
+                Some(TokenKind::Semi | TokenKind::RBrace) | None
+            ) {
+                self.record_python_expr(&expr);
+                let (mut trailing, end) = self.scan_rust_stmt_for_python()?;
+                let mut embedded = Vec::with_capacity(1 + trailing.len());
+                embedded.push(expr);
+                embedded.append(&mut trailing);
+                return Ok(StmtAst::Return {
+                    python_expr: None,
+                    embedded_python: embedded,
+                    span: Span::new(start, end),
+                });
             }
             let has_semi = self.consume_optional_semi();
             let end = if has_semi {
@@ -715,12 +1009,14 @@ impl<'a> SpyParser<'a> {
             self.record_python_expr(&expr);
             return Ok(StmtAst::Return {
                 python_expr: Some(expr),
+                embedded_python: Vec::new(),
                 span: Span::new(start, end),
             });
         }
-        let end = self.skip_rust_statement();
+        let (embedded_python, end) = self.scan_rust_stmt_for_python()?;
         Ok(StmtAst::Return {
             python_expr: None,
+            embedded_python,
             span: Span::new(start, end),
         })
     }
@@ -749,11 +1045,13 @@ impl<'a> SpyParser<'a> {
             return Ok(StmtAst::Block {
                 kind: BlockKind::Else,
                 span: Span::new(start, end),
+                header_python: Vec::new(),
                 statements: vec![inner],
             });
         }
 
         // Capture loop variable for `for <var> in ...` so it shadows outer Python aliases
+        // or inherits `PythonObject` when iterating over a Python iterable.
         let mut loop_binding = None;
         if kind == BlockKind::For
             && let Some(var_tok) = self.peek()
@@ -762,9 +1060,12 @@ impl<'a> SpyParser<'a> {
             loop_binding = Some(self.lexeme(var_tok).to_owned());
         }
 
-        // Scan header up to opening `{`
+        // Scan header up to opening `{`, recording any embedded Python expressions
+        let mut header_python = Vec::new();
+        let mut seen_for_in = false;
+        let mut for_iterates_py_var = false;
         while let Some(t) = self.peek() {
-            if t.kind == TokenKind::LBrace {
+            if t.kind == TokenKind::LBrace && !self.looks_like_py_dict_literal(self.pos) {
                 break;
             }
             if t.kind == TokenKind::Semi {
@@ -772,7 +1073,36 @@ impl<'a> SpyParser<'a> {
                 self.pos += 1;
                 return Ok(StmtAst::RustStmt {
                     span: Span::new(start, end),
+                    embedded_python: header_python,
                 });
+            }
+            if kind == BlockKind::For && t.kind == TokenKind::KwIn {
+                seen_for_in = true;
+                self.pos += 1;
+                // Check `for item in py_obj {` or `for item in &py_obj {`
+                let iter_idx = if self.peek().map(|n| n.kind) == Some(TokenKind::And) {
+                    self.pos + 1
+                } else {
+                    self.pos
+                };
+                if let Some(iter_tok) = self.tokens.get(iter_idx)
+                    && iter_tok.kind == TokenKind::Ident
+                    && self.scopes.lookup(self.lexeme(*iter_tok)) == Some(BindingKind::PythonObject)
+                    && self.tokens.get(iter_idx + 1).map(|n| n.kind) == Some(TokenKind::LBrace)
+                {
+                    for_iterates_py_var = true;
+                }
+                continue;
+            }
+            if self.starts_python_expr(self.pos) {
+                let expr = self.parse_python_root_expr()?;
+                self.record_python_expr(&expr);
+                header_python.push(expr);
+                continue;
+            }
+            if matches!(t.kind, TokenKind::LParen | TokenKind::LBracket) {
+                self.pos += 1;
+                continue;
             }
             self.advance_balanced_one();
         }
@@ -789,13 +1119,23 @@ impl<'a> SpyParser<'a> {
             return Ok(StmtAst::Block {
                 kind,
                 span: Span::new(start, block_end),
+                header_python,
                 statements: Vec::new(),
             });
         }
 
+        let for_iterates_python = kind == BlockKind::For
+            && seen_for_in
+            && (for_iterates_py_var || header_python.iter().any(PyExpr::uses_phase4_syntax));
+
         self.scopes.push();
         if let Some(var) = loop_binding {
-            self.scopes.insert(var, BindingKind::Rust);
+            let bind_kind = if for_iterates_python {
+                BindingKind::PythonObject
+            } else {
+                BindingKind::Rust
+            };
+            self.scopes.insert(var, bind_kind);
         }
         let (statements, body_span) = self.parse_block_body()?;
         self.scopes.pop();
@@ -803,6 +1143,7 @@ impl<'a> SpyParser<'a> {
         Ok(StmtAst::Block {
             kind,
             span: Span::new(start, body_span.end),
+            header_python,
             statements,
         })
     }
@@ -857,7 +1198,15 @@ impl<'a> SpyParser<'a> {
                     }
                     continue;
                 }
-                if depth == 1 && self.starts_python_expr(self.pos) {
+                if tok.kind == TokenKind::Ident
+                    && self.peek_at(1).map(|t| t.kind) == Some(TokenKind::Bang)
+                    && matches!(self.lexeme(tok), "py_dict" | "py_list")
+                {
+                    self.pos += 2;
+                    let _ = self.skip_macro_tail(tok.span.end);
+                    continue;
+                }
+                if self.starts_python_expr(self.pos) {
                     let expr = self.parse_python_root_expr()?;
                     self.record_python_expr(&expr);
                     embedded_python.push(expr);
@@ -970,6 +1319,7 @@ impl<'a> SpyParser<'a> {
         while let Some(tok) = self.peek() {
             match tok.kind {
                 TokenKind::Dot => {
+                    let dot_pos = self.pos;
                     self.pos += 1;
                     let Some(member) = self.peek() else {
                         return Err(self.syntax_err(
@@ -1001,11 +1351,26 @@ impl<'a> SpyParser<'a> {
 
                     if self.peek().map(|t| t.kind) == Some(TokenKind::LParen) {
                         let is_first_op = ops.is_empty();
-                        let looks_bridge = is_first_op
+                        let looks_module_bridge = is_first_op
                             && base_binding == Some(BindingKind::PythonModule)
                             && (had_turbofish || RUNTIME_BRIDGE_METHODS.contains(&member_name.as_str()));
+                        let looks_object_bridge = is_first_op
+                            && base_binding == Some(BindingKind::PythonObject)
+                            && (had_turbofish
+                                || SPY_OBJECT_BRIDGE_METHODS.contains(&member_name.as_str()));
 
-                        if looks_bridge {
+                        if !is_first_op
+                            && !is_runtime_bridge_api
+                            && (had_turbofish
+                                || SPY_OBJECT_CHAIN_BREAK_METHODS.contains(&member_name.as_str()))
+                        {
+                            // Terminate Python chain before a Rust `SpyObject` method
+                            // (e.g., `df["B"].max().as_i64()?` or `arr[0:2].to_vec::<i64>()?`).
+                            self.pos = dot_pos;
+                            break;
+                        }
+
+                        if looks_module_bridge || looks_object_bridge {
                             // Still verify args don't use Python dict literal / keyword syntax
                             let args_start = self.pos;
                             let end = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
@@ -1217,12 +1582,29 @@ impl<'a> SpyParser<'a> {
                 self.pos += 1;
                 continue;
             }
+            if tok.kind == TokenKind::ColonColon {
+                is_slice = true;
+                parts.push(None);
+                parts.push(None);
+                self.pos += 1;
+                continue;
+            }
 
-            let expr = self.parse_py_value_expr(&[TokenKind::Colon, TokenKind::RBracket])?;
+            let expr = self.parse_py_value_expr(&[
+                TokenKind::Colon,
+                TokenKind::ColonColon,
+                TokenKind::RBracket,
+            ])?;
             match self.peek().map(|t| t.kind) {
                 Some(TokenKind::Colon) => {
                     is_slice = true;
                     parts.push(Some(expr));
+                    self.pos += 1;
+                }
+                Some(TokenKind::ColonColon) => {
+                    is_slice = true;
+                    parts.push(Some(expr));
+                    parts.push(None);
                     self.pos += 1;
                 }
                 Some(TokenKind::RBracket) => {
@@ -1698,6 +2080,77 @@ impl<'a> SpyParser<'a> {
         self.eof_offset()
     }
 
+    fn register_let_pattern_bindings(&mut self, pattern: &str, kind: BindingKind) {
+        if is_simple_ident(pattern) {
+            self.scopes.insert(pattern.to_owned(), kind);
+        } else if let Some(idents) = extract_tuple_pattern_idents(pattern) {
+            for ident in idents {
+                if is_simple_ident(ident) {
+                    self.scopes.insert(ident.to_owned(), kind);
+                }
+            }
+        }
+    }
+
+    fn scan_rust_stmt_for_python(&mut self) -> Result<(Vec<PyExpr>, usize), ParseError> {
+        let mut embedded = Vec::new();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        while let Some(tok) = self.peek() {
+            match tok.kind {
+                TokenKind::Semi if paren_depth == 0 && bracket_depth == 0 => {
+                    let end = tok.span.end;
+                    self.pos += 1;
+                    return Ok((embedded, end));
+                }
+                TokenKind::RBrace if paren_depth == 0 && bracket_depth == 0 => {
+                    let end = self
+                        .tokens
+                        .get(self.pos.saturating_sub(1))
+                        .map(|t| t.span.end)
+                        .unwrap_or(tok.span.start);
+                    return Ok((embedded, end));
+                }
+                TokenKind::Ident
+                    if self.peek_at(1).map(|t| t.kind) == Some(TokenKind::Bang)
+                        && matches!(self.lexeme(tok), "py_dict" | "py_list") =>
+                {
+                    self.pos += 2;
+                    let _ = self.skip_macro_tail(tok.span.end);
+                }
+                _ if self.starts_python_expr(self.pos) => {
+                    let expr = self.parse_python_root_expr()?;
+                    self.record_python_expr(&expr);
+                    embedded.push(expr);
+                }
+                TokenKind::LParen => {
+                    paren_depth += 1;
+                    self.pos += 1;
+                }
+                TokenKind::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                TokenKind::LBracket => {
+                    bracket_depth += 1;
+                    self.pos += 1;
+                }
+                TokenKind::RBracket => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                TokenKind::LBrace => {
+                    // Preserve nested Rust blocks verbatim so shadowed inner bindings stay safe.
+                    let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Ok((embedded, self.eof_offset()))
+    }
+
     fn skip_rust_statement(&mut self) -> usize {
         while let Some(tok) = self.peek() {
             match tok.kind {
@@ -1891,6 +2344,37 @@ fn is_simple_ident(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_spy_object_type_annotation(ty: &str) -> bool {
+    let trimmed = ty.trim();
+    trimmed == "SpyObject" || trimmed.ends_with("::SpyObject")
+}
+
+fn extract_tuple_pattern_idents(pattern: &str) -> Option<Vec<&str>> {
+    let trimmed = pattern.trim();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+    if inner.contains('(') || inner.contains('[') || inner.contains('{') {
+        return None;
+    }
+    let mut idents = Vec::new();
+    for part in inner.split(',') {
+        let piece = part.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let clean = piece.strip_prefix("mut ").map(str::trim).unwrap_or(piece);
+        if clean == "_" || is_simple_ident(clean) {
+            idents.push(clean);
+        } else {
+            return None;
+        }
+    }
+    if idents.is_empty() {
+        None
+    } else {
+        Some(idents)
+    }
 }
 
 fn try_parse_python_use(

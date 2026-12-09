@@ -290,7 +290,7 @@ Parser ko identify karna hoga:
 
 **Deliverable:** SPY can parse the desired mixed syntax.
 
-### **Phase 5 — SPY code generator** 🔜 Next
+### **Phase 5 — SPY code generator** ✅ Done
 
 Estimated: 3–5 weeks
 
@@ -339,7 +339,7 @@ Tasks:
 
 **Deliverable:** SPY compiles its first mixed Rust/Python application.
 
-### **Phase 6 — Rust and Python interoperability**
+### **Phase 6 — Rust and Python interoperability** ✅ Done
 
 Estimated: 2–3 weeks
 
@@ -376,7 +376,7 @@ fn main() {
 
 **Deliverable:** Rust values can be passed to Python and Python results can be extracted into Rust types.
 
-### **Phase 7 — Python ecosystem compatibility**
+### **Phase 7 — Python ecosystem compatibility** 🔜 Next
 
 Estimated: 2–4 weeks
 

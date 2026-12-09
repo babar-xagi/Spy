@@ -5,10 +5,11 @@ Welcome to the **SPY (Super Python)** user guide and cookbook! 🐍🦀
 SPY lets you write **native Rust** and **embedded Python** together in a **single `.rs` file** — giving you Rust's native speed for hot loops and data processing alongside Python's massive library ecosystem.
 
 > [!NOTE]
-> **What works today (Release `spy-0.03`, Phases 0–4):**
-> - ✅ **Phases 0–3 (Compile & Run Today)**: Pure Rust `.rs` files, `use python::...;` imports with aliases/groups/caching, full `SpyObject` API, `py_dict!`/`py_list!` macros, fluent `SpyResultExt` chaining, `SpyCallable`, `SpySession`, inline `eval_module_code`, and standalone executables with embedded `rpath`.
-> - ✅ **Phase 4 (Parse & Inspect AST Today)**: Full mixed Rust + Python-style syntax parser (`pd.DataFrame({"A": [1, 2, 3]})`, `df["B"].max()`, `df["A"][0:2]`, keyword arguments) via `spy ast` and `spy tokens`.
-> - 🔜 **Phase 5 (Up Next)**: Automatic Rust code generation for Phase 4 Python-style sugar expressions.
+> **What works today (Phases 0–6):**
+> - ✅ **Phases 0–3 (Runtime & Imports)**: Pure Rust `.rs` files, `use python::...;` imports with aliases/groups/caching, full `SpyObject` API, `py_dict!`/`py_list!`/`py_tuple!` macros, fluent `SpyResultExt` chaining, `SpyCallable`, `SpySession`, inline `eval_module_code`, and standalone executables with embedded `rpath`.
+> - ✅ **Phases 4–5 (Mixed Syntax Parser, Codegen & Source Maps)**: Compiles and runs mixed Rust + Python-style syntax (`pd.DataFrame({"A": [1, 2, 3]})`, `df["B"].max()`, `scores[::-1]`, `d["k"] = v`) using single-GIL `SpySession` lowering, 1:1 line alignment, and `SourceMap` error rewriting (`spy ast`, `spy emit --source-map`).
+> - ✅ **Phase 6 (Two-Way Rust ↔ Python Interop)**: Smooth borrow-safe conversion of `i32`/`i64`, `f32`/`f64`, `bool`, `String`, `Vec<T>`, `HashMap`/`BTreeMap`, `HashSet`/`BTreeSet`, `Option<T>`, tuples & destructuring, `SpyBytes`, `SpyObject` collections, custom structs (`impl_spy_record!`), typed Rust function returns, `for ... in <py_iterable>`, and rich `ConversionError` diagnostics.
+> - 🔜 **Phase 7 (Up Next)**: Third-party Python ecosystem compatibility matrix & venv testing.
 
 ---
 
@@ -21,9 +22,10 @@ flowchart LR
     A["1. Getting Started\nSetup + First App"] --> B["2. Python Imports\nuse python::..."]
     B --> C["3. Object System\nSpyObject + Macros"]
     C --> D["4. Performance\nGIL + SpySession"]
-    D --> E["5. Mixed Syntax\nPhase 4 AST Parser"]
-    E --> F["6. CLI Reference\nFlags + Env Vars"]
-    F --> G["7. Architecture\nCompiler Internals"]
+    D --> E["5. Mixed Syntax\nPhase 4-5 Parser + Codegen"]
+    E --> F["6. Rust-Python Interop\nPhase 6 Types + Structs"]
+    F --> G["7. CLI Reference\nFlags + Env Vars"]
+    G --> H["8. Architecture\nCompiler Internals"]
 ```
 
 ---
@@ -36,7 +38,8 @@ flowchart LR
 | [**Python Imports Guide**](PYTHON_IMPORTS.md) | 📦 | `use python::...;` syntax (`as` aliases, submodules, `{...}` groups), how `spy-codegen` lowers imports into `PyOnceLock`, calling functions/classes, inline Python modules, and `ImportError` diagnostics. |
 | [**Object System Cookbook**](OBJECT_SYSTEM_COOKBOOK.md) | 🧩 | Step-by-step recipes for `SpyObject`, `py_dict!`, `py_list!`, attributes, indexing, Python slicing, `navigate`, `SpyResultExt` chaining, Rust ↔ Python conversions, and exception handling. |
 | [**Performance & GIL Cookbook**](PERFORMANCE_COOKBOOK.md) | ⚡ | Understanding the GIL, choosing between `LazyPyModule`, `SpyCallable`, and `SpySession`, `SpyRuntime::detach`, verified benchmarks, and fast incremental build tips. |
-| [**Mixed Syntax & Parser Guide**](SYNTAX_AND_PARSER.md) | 🔍 | How the Phase 4 custom parser recognizes Python dicts, lists, slices, kwargs, and chained object access inside `.rs` files, lexical scope tracking, `spy ast`, and caret diagnostics. |
+| [**Mixed Syntax, Parser & Codegen Guide**](SYNTAX_AND_PARSER.md) | 🔍 | How Phases 4–5 parse and lower Python dicts, lists, slices (`[::-1]`), kwargs, assignments, and typed extractions into single-GIL Rust with source maps (`spy ast`, `spy emit --source-map`). |
+| [**Rust ↔ Python Interop Cookbook**](INTEROP_COOKBOOK.md) | 🔁 | Phase 6 two-way conversion matrix (`Vec`, `HashMap`, `Option`, tuples, `SpyBytes`, `SpyObject` collections), `impl_spy_record!` structs, tuple unpacking, `for ... in <py_iterable>`, typed Rust returns, and `ConversionError`. |
 | [**CLI & Environment Reference**](CLI_REFERENCE.md) | 💻 | Every `spy` subcommand (`run`, `build`, `check`, `doctor`, `tokens`, `ast`, `emit`), flags, environment variables, and troubleshooting table. |
 | [**Architecture Overview**](ARCHITECTURE.md) | 🏛️ | Crate boundaries (`spy-cli`, `spy-compiler`, `spy-parser`, `spy-codegen`, `spy-runtime`), compilation pipeline, and dependency decoupling. |
 
@@ -49,6 +52,8 @@ flowchart LR
 | [`examples/hello.rs`](../examples/hello.rs) | Phase 0 | `cargo run --offline -p spy-cli -- run examples/hello.rs -- --phase 0` |
 | [`examples/python_imports.rs`](../examples/python_imports.rs) | Phases 1–2 | `cargo run --offline -p spy-cli -- run examples/python_imports.rs` |
 | [`examples/python_objects.rs`](../examples/python_objects.rs) | Phase 3 | `cargo run --offline -p spy-cli -- run examples/python_objects.rs` |
-| [`examples/mixed_syntax.rs`](../examples/mixed_syntax.rs) | Phase 4 | `cargo run --offline -p spy-cli -- ast examples/mixed_syntax.rs` |
+| [`examples/mixed_app.rs`](../examples/mixed_app.rs) | Phase 5 | `cargo run --offline -p spy-cli -- run examples/mixed_app.rs` |
+| [`examples/rust_python_interop.rs`](../examples/rust_python_interop.rs) | Phase 6 | `cargo run --offline -p spy-cli -- run examples/rust_python_interop.rs` |
+| [`examples/mixed_syntax.rs`](../examples/mixed_syntax.rs) | Phases 4–5 | `cargo run --offline -p spy-cli -- check examples/mixed_syntax.rs` |
 
 Also see [`benchmark/benchmark.md`](../benchmark/benchmark.md) for detailed charts comparing SPY against CPython 3.15.2.

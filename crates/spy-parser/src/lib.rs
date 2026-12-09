@@ -314,4 +314,172 @@ fn main() -> spy_runtime::SpyResult<()> {
         let err = parse_source(bad_slice).expect_err("triple colon slice should fail");
         assert!(err.to_string().contains("at most two `:`"));
     }
+
+    #[test]
+    fn parses_phase5_assignments_double_colon_slices_typed_lets_and_spy_params() {
+        let src = r#"
+use python::math;
+
+fn helper(data: &spy_runtime::SpyObject) -> Vec<i64> {
+    let rev: Vec<i64> = data["scores"][::-1];
+    let step2: Vec<i64> = data["scores"][1::2];
+    let _ = step2;
+    rev
+}
+
+fn main() -> spy_runtime::SpyResult<()> {
+    let d = {"scores": [1, 2, 3, 4]};
+    d["extra"] = [9, 10];
+    let root: f64 = math.sqrt(16.0)?;
+    let chained = d["scores"][0].as_i64()? + 1;
+    let formatted = format!("v={}", d["extra"][-1]);
+    let _ = (helper(&d), root, chained, formatted);
+    Ok(())
+}
+"#;
+        let program = parse_source(src).expect("Phase 5 constructs should parse cleanly");
+
+        let helper_fn = program
+            .ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TopLevelItem::Function(f) if f.name == "helper" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        // `rev: Vec<i64>` and `step2: Vec<i64>` are extracted to Rust, so binding_kind == Rust
+        let rev_let = match &helper_fn.statements[0] {
+            StmtAst::Let(l) => l,
+            other => panic!("expected Let, got {other:?}"),
+        };
+        assert_eq!(rev_let.binding_kind, BindingKind::Rust);
+        match rev_let.init_python.as_ref().unwrap() {
+            PyExpr::ObjectExpr(obj) => {
+                assert!(matches!(
+                    obj.ops.last(),
+                    Some(PyAccessOp::Slice {
+                        start: None,
+                        stop: None,
+                        step: Some(_),
+                        ..
+                    })
+                ));
+            }
+            other => panic!("expected slice ObjectExpr, got {other:?}"),
+        }
+
+        let main_fn = program
+            .ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TopLevelItem::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            main_fn.statements[1],
+            StmtAst::PythonAssign { .. }
+        ));
+        let root_let = match &main_fn.statements[2] {
+            StmtAst::Let(l) => l,
+            other => panic!("expected Let, got {other:?}"),
+        };
+        assert!(program.has_trailing_try(root_let.init_python.as_ref().unwrap().span()));
+        assert_eq!(root_let.binding_kind, BindingKind::Rust);
+
+        // `format!("v={}", d["extra"][-1])` embedded python inside Rust let initializer
+        let fmt_let = match &main_fn.statements[4] {
+            StmtAst::Let(l) => l,
+            other => panic!("expected Let, got {other:?}"),
+        };
+        assert_eq!(fmt_let.embedded_python.len(), 1);
+    }
+
+    #[test]
+    fn parses_phase6_return_types_tuple_unpack_bare_coercion_and_py_for_loops() {
+        let src = r#"
+use python::statistics as stats;
+
+fn py_mean(nums: &[f64]) -> f64 {
+    stats.mean(nums)
+}
+
+fn main() {
+    let payload = {"tags": ["a", "b"], "pair": ("x", 42)};
+    let pair = payload["pair"];
+    let (k_py, v_py) = pair;
+    let (k_rs, v_rs): (String, i64) = pair;
+    for tag in payload["tags"] {
+        let up: String = tag.upper();
+        let _ = up;
+    }
+    let _ = (py_mean(&[1.0, 2.0]), k_py.upper(), v_py, k_rs, v_rs);
+}
+"#;
+        let program = parse_source(src).expect("Phase 6 interop syntax should parse cleanly");
+
+        let mean_fn = program
+            .ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TopLevelItem::Function(f) if f.name == "py_mean" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(mean_fn.return_type.as_deref(), Some("f64"));
+
+        let main_fn = program
+            .ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TopLevelItem::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        // `let (k_py, v_py) = pair;` -> bare PythonVariable init_python, binding_kind == PythonObject
+        let unpack_py = match &main_fn.statements[2] {
+            StmtAst::Let(l) => l,
+            other => panic!("expected Let, got {other:?}"),
+        };
+        assert_eq!(unpack_py.binding_kind, BindingKind::PythonObject);
+        assert!(matches!(
+            unpack_py.init_python,
+            Some(PyExpr::Ident {
+                origin: PyIdentOrigin::PythonVariable,
+                ..
+            })
+        ));
+        // `let (k_rs, v_rs): (String, i64) = pair;` -> binding_kind == Rust
+        let unpack_rs = match &main_fn.statements[3] {
+            StmtAst::Let(l) => l,
+            other => panic!("expected Let, got {other:?}"),
+        };
+        assert_eq!(unpack_rs.binding_kind, BindingKind::Rust);
+        assert!(matches!(
+            unpack_rs.init_python,
+            Some(PyExpr::Ident {
+                origin: PyIdentOrigin::PythonVariable,
+                ..
+            })
+        ));
+        // Inside `for tag in payload["tags"]`, `tag.upper()` is parsed as Python syntax
+        match &main_fn.statements[4] {
+            StmtAst::Block {
+                kind: BlockKind::For,
+                statements,
+                ..
+            } => {
+                let inner_let = match &statements[0] {
+                    StmtAst::Let(l) => l,
+                    other => panic!("expected inner Let, got {other:?}"),
+                };
+                assert!(inner_let.init_python.is_some());
+            }
+            other => panic!("expected For block, got {other:?}"),
+        }
+    }
 }

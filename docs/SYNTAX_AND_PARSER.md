@@ -1,11 +1,11 @@
-# 🔍 Mixed Syntax & Custom SPY Parser Guide (Phase 4)
+# 🔍 Mixed Syntax, Parser & Code Generator Guide (Phases 4–5)
 
-In **Phase 4**, SPY gained its custom mixed Rust + Python-style parser (`spy-parser`) capable of understanding **both** native Rust syntax and Python-style dictionaries, lists, slicing, keyword arguments, and chained object expressions in the **same `.rs` file**.
+In **Phases 4–5**, SPY pairs its custom mixed Rust + Python-style parser (`spy-parser`) with its single-GIL Rust code generator and source mapper (`spy-codegen`), letting you **parse, check, compile, and run** native Rust alongside natural Python dictionaries, lists, slicing, keyword arguments, assignments, and chained object expressions in the **same `.rs` file**.
 
-> [!IMPORTANT]
-> **Phase 4 vs Phase 5 Boundary:**
-> - ✅ **Phase 4 (Implemented Now)**: `spy-parser` lexes and parses mixed Rust + Python syntax into a full typed AST (`ProgramAst`) inspectable with `spy ast <file.rs>` and `spy tokens <file.rs>`.
-> - 🔜 **Phase 5 (Next Milestone)**: `spy-codegen` will lower Phase 4 Python-style expressions (`pd.DataFrame({"A": [1, 2, 3]})`, `df["B"].max()`) into executable Rust/`spy_runtime` calls. Today, passing unlowered Phase 4 sugar to `spy emit`/`spy check` yields a clear `CodegenError::UnsupportedPhase4Syntax` diagnostic instead of confusing `rustc` errors.
+> [!TIP]
+> **Phases 4 & 5 Are Both Live (Milestone 1 Complete!):**
+> - ✅ **Phase 4 (`spy-parser`)**: Lexes and parses mixed Rust + Python syntax into a full typed AST (`ProgramAst`) inspectable with `spy ast <file.rs>` and `spy tokens <file.rs>`.
+> - ✅ **Phase 5 (`spy-codegen` + `SourceMap`)**: Lowers Python-style expressions (`pd.DataFrame({"A": [1, 2, 3]})`, `df["B"].max()`, `scores[::-1]`, `d["k"] = v`, typed `let root: f64 = math.sqrt(144.0);`) into single-GIL `SpyRuntime::session` Rust code with 1:1 line alignment and source-mapped diagnostics (`spy emit --source-map`).
 
 ---
 
@@ -19,7 +19,9 @@ flowchart TD
     Scope --> Body["Function & Block Parser\nlet bindings, control flow, macros, PyExpr"]
     Body --> AST["ProgramAst\nitems, python_exprs, python_dicts, python_lists"]
     AST --> Inspect["spy ast / spy tokens\nHuman-Readable Tree + Spans"]
-    AST --> Guard["spy-codegen\nPass Phase 0-3 Rust OR Emit Phase 5 Guard"]
+    AST --> Codegen["spy-codegen (Phase 5)\nSingle-GIL SpySession + SourceMap"]
+    Codegen --> Emit["spy emit / --source-map\n1:1 Line-Aligned Rust"]
+    Codegen --> Run["spy check / build / run\nNative Executable + Source-Mapped Errors"]
 ```
 
 ---
@@ -76,8 +78,10 @@ SPY explicitly preserves backward compatibility with Phases 1–3:
 | **Direct call** | `callable_obj(1, 2)` | `PyAccessOp::Call` |
 | **Attribute access** | `df.shape`, `math.pi` | `PyAccessOp::Attr` |
 | **Subscript index** | `df["B"]`, `arr[0]`, `arr[-1]` | `PyAccessOp::Index` |
-| **Python slice** | `df["A"][0:2]`, `arr[::2]`, `arr[1:]` | `PyAccessOp::Slice` |
+| **Python slice** | `df["A"][0:2]`, `arr[::-1]`, `arr[1::2]` | `PyAccessOp::Slice` |
 | **Keyword arguments** | `json.dumps(summary, sort_keys=true, indent=2)` | `PyCallArg::Keyword` |
+| **Item / attr assignment** | `dataset["bonus"] = [5, 15]`, `ns.count = 42` | `StmtAst::PythonAssign` |
+| **Typed extraction** | `let root: f64 = math.sqrt(144.0);` | `LetStmtAst` + `__spy.extract` |
 | **Python literals** | `None`, `True`/`true`, `False`/`false`, `-5`, `not x` | `PyExpr::NoneLit`, `Bool`, `Unary` |
 | **Embedded Rust exprs** | `{"native_sum": calculate(100_000_000)}` | `PyExpr::RustExpr` |
 
@@ -187,3 +191,40 @@ Other caught syntax errors include:
 - Positional argument placed after a keyword argument (`json.dumps(indent=2, 42)`)
 - More than two `:` separators in a slice (`a[1:2:3:4]`)
 - Malformed or empty `use python::{};` imports
+
+---
+
+## 6. 🧬 Phase 5 Code Generation, Typed Extraction & Source Maps
+
+### A. Single-GIL Lowering & Borrow-Safe References (`SpyToPy`)
+
+Every Phase 5 Python expression tree lowers into a **single** `spy_runtime::SpyRuntime::session(|__spy| { ... })` call, so nested dicts, lists, slices, chained method calls, and heterogeneous keyword arguments (`sort_keys=true, indent=2`) execute in **one** GIL acquisition.
+
+All Rust variables and `SpyObject` bindings are passed through the borrow-safe `SpyToPy` trait (`__spy.val(&var)?`), meaning variables like `maximum`, `summary`, `String`, and `Vec<T>` are **never moved** when passed into Python!
+
+### B. Automatic Python → Rust Conversions & Error Handling
+
+| Written in SPY `.rs` | Generated Type | Error Behavior |
+| --- | --- | --- |
+| `let df = pd.DataFrame({...});` | `SpyObject` (`Display` + `Debug` + `IntoPyObject`) | Prints source-located error & exits (`unwrap_or_exit`) |
+| `let root: f64 = math.sqrt(144.0);` | Native Rust `f64` (`BindingKind::Rust`) | Extracts inside same GIL; `unwrap_or_exit` on failure |
+| `let middle: Vec<i64> = data["scores"][1:4];` | Native Rust `Vec<i64>` (`BindingKind::Rust`) | Extracts inside same GIL; `unwrap_or_exit` on failure |
+| `let root: f64 = math.sqrt(144.0)?;` | Native Rust `f64` inside `-> SpyResult<()>` | Propagates `RuntimeError` via `?` |
+| `let res: spy_runtime::SpyResult<f64> = math.sqrt(-1.0);` | `SpyResult<f64>` | Captures `Ok`/`Err` directly for `match` |
+
+### C. Runnable Stdlib Showcase (`examples/mixed_app.rs`) & Source Maps
+
+Try the zero-dependency Phase 5 mixed-syntax app live right now:
+
+```bash
+# Compile & execute mixed Rust + Python-style syntax
+cargo run --offline -p spy-cli -- run examples/mixed_app.rs
+
+# Inspect the generated single-GIL Rust source
+cargo run --offline -p spy-cli -- emit examples/mixed_app.rs
+
+# Inspect the 1:1 line-aligned source map table
+cargo run --offline -p spy-cli -- emit --source-map examples/mixed_syntax.rs
+```
+
+When `rustc` or `Cargo` reports a compile error in a SPY file, `spy-compiler` automatically rewrites temporary `src/main.rs:line:col` paths back to your original `.rs` file path and attaches `lowered by SPY` notes showing the original Python construct!

@@ -21,7 +21,7 @@ Complete command-line reference for the `spy` binary (`crates/spy-cli`) and ever
 | `spy doctor` | Inspect OS/WSL2, Rust, C/C++, Python, and PyO3 readiness | Optional (`--probe`) |
 | `spy ast` | Parse and pretty-print the Phase 4 mixed Rust/Python AST | ❌ No (`~2.9 ms`) |
 | `spy tokens` | Print zero-copy tokens, spans, and AST summary counts | ❌ No |
-| `spy emit` | Print lowered Rust source without compiling | ❌ No |
+| `spy emit` | Print lowered Rust source (or `--source-map` table) without compiling | ❌ No |
 
 ---
 
@@ -44,6 +44,7 @@ spy run <FILE> [--release] [--edition <EDITION>] [-- <ARGS>...]
 ```bash
 spy run examples/hello.rs -- --phase 0
 spy run examples/python_objects.rs --release
+spy run examples/mixed_app.rs
 ```
 
 ---
@@ -77,10 +78,13 @@ Fast syntax and Rust type-checking without writing output executables.
 spy check <FILE> [--edition <EDITION>]
 ```
 
-**Example:**
+**Examples:**
 ```bash
 spy check examples/python_objects.rs
 # Output: ok: `examples/python_objects.rs` passed SPY check (2 Python import(s))
+
+spy check examples/mixed_syntax.rs
+# Output: ok: `examples/mixed_syntax.rs` passed SPY check (3 Python import(s), 8 lowered Python expr(s))
 ```
 
 ---
@@ -122,10 +126,20 @@ spy tokens <FILE>
 ---
 
 ### 🧬 `spy emit`
-Prints the exact lowered Rust source that `spy-codegen` feeds to `rustc`/`Cargo` (with 1:1 line-number preservation).
+Prints the exact lowered Rust source that `spy-codegen` feeds to `rustc`/`Cargo` (with 1:1 line-number preservation), or prints the Phase 5 source map table with `--source-map`.
 
 ```bash
-spy emit examples/python_imports.rs
+spy emit <FILE> [--source-map]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--source-map` | Print the `SourceMap` table mapping generated Rust `line:col` ranges back to original SPY `.rs` locations |
+
+**Examples:**
+```bash
+spy emit examples/mixed_app.rs
+spy emit --source-map examples/mixed_syntax.rs
 ```
 
 ---
@@ -152,6 +166,7 @@ spy emit examples/python_imports.rs
 | --- | --- | --- |
 | `no PyO3-compatible Python environment available` | Only system Python without `libpython3.x.so` in `LIBDIR` was found | Install `uv python install 3.15` (and add `~/.local/bin` to `PATH`) or `sudo apt install python3-dev` |
 | `failed to import Python module 'pandas'` | Package is not installed in the Python selected by SPY | Activate your virtualenv (`VIRTUAL_ENV`) or run `PYO3_PYTHON=/path/to/venv/bin/python spy run ...` |
-| `Python object expression ... requires Phase 5 code generation` | File uses Phase 4 Python-style sugar (`pd.DataFrame({...})`) with `spy run`/`check`/`emit` | Inspect AST with `spy ast <file.rs>`, or use Phase 3 `SpyObject` / `py_dict!` APIs until Phase 5 lands |
+| `spy runtime error at app.rs:21:14 (...)` | A Python exception was raised in a Phase 5 expression without `?` / `SpyResult` | Inspect the exact file/line/snippet and Python traceback, or capture with `let res: spy_runtime::SpyResult<T> = ...;` or `?` |
+| `rustc`/`Cargo` error inside a lowered Python expression | Type mismatch or borrow error interacting with generated Rust | SPY automatically rewrites temporary `src/main.rs` paths to your original `.rs` file with `lowered by SPY` notes; run `spy emit --source-map <file.rs>` to inspect exact mappings |
 | `cannot move out of static item` on an imported Python module | Moving a `LazyPyModule` by value (`let _ = math;`) instead of borrowing | Borrow `&math` or call methods (`math.name()`, `math.call(...)`) |
 | `error: no matching package named ...` in `--offline` mode | Local `~/.cargo/registry` cache hasn't been populated yet | Run `cargo fetch --locked` once with internet access |

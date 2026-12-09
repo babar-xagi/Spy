@@ -15,10 +15,10 @@ pub use pyo3_compat::{
 };
 #[cfg(feature = "embedded")]
 pub use runtime::{
-    cached_module_names, clear_module_cache, eval_module_code, import_module,
+    cached_module_names, clear_module_cache, eval_module_code, extract_record_field, import_module,
     import_module_uncached, preload_lazy_modules, preload_lazy_or_exit, preload_modules,
-    preload_or_exit, LazyPyModule, RuntimeInfo, SpyCallable, SpyModule, SpyObject, SpyPathStep,
-    SpyResult, SpyResultExt, SpyRuntime, SpySession,
+    preload_or_exit, unwrap_or_exit, LazyPyModule, RuntimeInfo, SpyBytes, SpyCallable, SpyModule,
+    SpyObject, SpyPathStep, SpyResult, SpyResultExt, SpyRuntime, SpySession, SpyToPy,
 };
 
 #[cfg(feature = "embedded")]
@@ -57,6 +57,15 @@ pub enum RuntimeError {
         exc_type: String,
         message: String,
         traceback: Option<String>,
+    },
+
+    #[error(
+        "failed to convert Python `{actual_python_type}` into Rust `{expected_rust_type}`: {detail}"
+    )]
+    ConversionError {
+        expected_rust_type: String,
+        actual_python_type: String,
+        detail: String,
     },
 
     #[error("I/O error in runtime probe: {0}")]
@@ -302,5 +311,148 @@ class Greeter:
             SpyRuntime::detach(py, || (0u64..1000).sum::<u64>())
         });
         assert_eq!(total, 499_500);
+    }
+
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn phase5_session_builders_borrow_conversions_slices_and_kwargs() {
+        use std::collections::{BTreeMap, HashMap};
+
+        static JSON: LazyPyModule = LazyPyModule::new("json");
+        let name = String::from("SPY");
+        let nums = vec![10i64, 20, 30, 40, 50];
+        let mut map = HashMap::new();
+        map.insert("a", 1i64);
+        let mut btree = BTreeMap::new();
+        btree.insert("k", 2i64);
+        let opt_some: Option<i64> = Some(7);
+        let opt_none: Option<i64> = None;
+
+        let (reversed, json_str, negated, not_false): (Vec<i64>, String, i64, bool) =
+            SpyRuntime::session(|s| {
+                // Borrow-safe conversions leave Rust variables usable afterward
+                let py_nums = s.val(&nums)?;
+                let py_rev = s.slice(&py_nums, None, None, Some(s.val(&(-1i64))?))?;
+                let rev: Vec<i64> = s.extract(py_rev)?;
+
+                let py_dict = s.make_dict(&[
+                    (s.val(&"name")?, s.val(&name)?),
+                    (s.val(&"map")?, s.val(&map)?),
+                    (s.val(&"btree")?, s.val(&btree)?),
+                    (s.val(&"some")?, s.val(&opt_some)?),
+                    (s.val(&"none")?, s.val(&opt_none)?),
+                    (s.val(&"tup")?, s.make_tuple(&[s.val(&1i64)?, s.val(&"x")?])?),
+                ])?;
+                let json_mod = s.val(&JSON)?;
+                let dumped = s.call_method(
+                    &json_mod,
+                    "dumps",
+                    &[py_dict],
+                    &[("sort_keys", s.val(&true)?), ("indent", s.val(&0i64)?)],
+                )?;
+                let dumped_s: String = s.extract(dumped)?;
+
+                let neg_val = s.unary_neg(&s.val(&42i64)?)?;
+                let neg_i: i64 = s.extract(neg_val)?;
+                let not_val = s.unary_not(&s.val(&false)?)?;
+                let not_b: bool = s.extract(not_val)?;
+
+                Ok((rev, dumped_s, neg_i, not_b))
+            })
+            .expect("phase5 session operations should succeed");
+
+        // Confirm original Rust values were borrowed, never moved
+        assert_eq!(name, "SPY");
+        assert_eq!(nums.len(), 5);
+        assert_eq!(reversed, vec![50, 40, 30, 20, 10]);
+        assert!(json_str.contains("\"name\": \"SPY\""));
+        assert!(json_str.contains("\"none\": null"));
+        assert_eq!(negated, -42);
+        assert!(not_false);
+    }
+
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn phase6_bidirectional_interop_bytes_tuples_records_and_errors() {
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+        #[derive(Debug, PartialEq)]
+        struct Metric {
+            label: String,
+            count: i32,
+            values: Vec<f64>,
+            note: Option<String>,
+        }
+        crate::impl_spy_record!(Metric {
+            label: String,
+            count: i32,
+            values: Vec<f64>,
+            note: Option<String>,
+        });
+
+        let tup = crate::py_tuple!(10i32, "hi", true).expect("py_tuple! should build 3-tuple");
+        let (a, b, c): (i32, String, bool) = tup.to_tuple3().unwrap();
+        assert_eq!((a, b.as_str(), c), (10, "hi", true));
+        assert_eq!(i32::try_from(&tup.at(0).unwrap()).unwrap(), 10);
+        assert_eq!(tup.at(0).as_i32().unwrap(), 10);
+        assert_eq!(tup.at(0).as_u64().unwrap(), 10);
+        assert_eq!(tup.at(0).as_usize().unwrap(), 10);
+
+        let py_bytes = SpyObject::from_bytes(b"\x01\x02SPY");
+        assert_eq!(py_bytes.to_bytes().unwrap(), b"\x01\x02SPY");
+        let extracted_bytes: SpyBytes = py_bytes.extract().unwrap();
+        assert_eq!(extracted_bytes.as_slice(), b"\x01\x02SPY");
+
+        let dict = crate::py_dict! {
+            "a" => 1i64,
+            "b" => 2i64,
+        }
+        .unwrap();
+        assert_eq!(dict.keys().unwrap().len(), 2);
+        assert_eq!(dict.values().unwrap().len(), 2);
+        assert_eq!(dict.items().unwrap().len(), 2);
+        let btree: BTreeMap<String, i64> = dict.to_btreemap().unwrap();
+        assert_eq!(btree.get("a"), Some(&1));
+        let map_objs: HashMap<String, SpyObject> = dict.extract().unwrap();
+        assert_eq!(map_objs["b"].as_i64().unwrap(), 2);
+
+        let list = crate::py_list![3i64, 1i64, 3i64, 2i64].unwrap();
+        let hset: HashSet<i64> = list.to_hashset().unwrap();
+        let bset: BTreeSet<i64> = list.to_btreeset().unwrap();
+        assert_eq!(hset.len(), 3);
+        assert_eq!(bset.into_iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+        let collected: Vec<i64> = (&list).into_iter().map(|o| o.as_i64().unwrap()).collect();
+        assert_eq!(collected, vec![3, 1, 3, 2]);
+
+        let none_obj = SpyObject::none();
+        assert_eq!(none_obj.as_option::<i64>().unwrap(), None);
+
+        // Round-trip custom struct via `impl_spy_record!`
+        let m = Metric {
+            label: "latency".to_owned(),
+            count: 5,
+            values: vec![1.25, 2.5],
+            note: Some("ok".to_owned()),
+        };
+        let py_m = SpyObject::from_rust(&m).unwrap();
+        let restored: Metric = py_m.extract().unwrap();
+        assert_eq!(restored, m);
+
+        // Structured `ConversionError` on Python -> Rust mismatch
+        let bad_err = SpyObject::from_rust("not_a_float")
+            .unwrap()
+            .as_f32()
+            .expect_err("str -> f32 should return ConversionError");
+        match bad_err {
+            RuntimeError::ConversionError {
+                expected_rust_type,
+                actual_python_type,
+                ..
+            } => {
+                assert_eq!(expected_rust_type, "f32");
+                assert_eq!(actual_python_type, "str");
+            }
+            other => panic!("expected ConversionError, got {other:?}"),
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use spy_codegen::{generate_rust, GeneratedArtifact};
+use spy_codegen::{generate_rust_with_options, CodegenOptions, GeneratedArtifact};
 use spy_parser::{parse_source, ParsedProgram};
 use spy_runtime::CompatibilityStatus;
 
@@ -46,7 +46,10 @@ pub fn parse_and_translate(
     input_path: &Path,
 ) -> Result<(ParsedProgram, GeneratedArtifact), CompilerError> {
     let parsed = parse_file(input_path)?;
-    let generated = generate_rust(&parsed)?;
+    let options = CodegenOptions {
+        source_name: Some(input_path.display().to_string()),
+    };
+    let generated = generate_rust_with_options(&parsed, &options)?;
     Ok((parsed, generated))
 }
 
@@ -55,8 +58,9 @@ pub fn check_file(
     input_path: &Path,
     edition: Option<&str>,
 ) -> Result<GeneratedArtifact, CompilerError> {
-    let (_, generated) = parse_and_translate(input_path)?;
+    let (parsed, generated) = parse_and_translate(input_path)?;
     let edition = edition.unwrap_or("2024");
+    let orig_label = input_path.display().to_string();
 
     if !generated.requires_python_runtime {
         let rustc = require_rustc()?;
@@ -77,21 +81,31 @@ pub fn check_file(
             .output()?;
 
         if !output.status.success() {
-            return Err(CompilerError::RustcFailed {
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let src_hint = src_file.display().to_string();
+            let stderr = generated.source_map.rewrite_compiler_stderr(
+                &raw,
+                &[src_hint.as_str()],
+                &parsed.source,
+                &orig_label,
+            );
+            return Err(CompilerError::RustcFailed { stderr });
         }
         return Ok(generated);
     }
 
     let runner = prepare_python_cargo_project(input_path, &generated, edition)?;
-    let output = runner
-        .cargo_command("check")
-        .output()?;
+    let output = runner.cargo_command("check").output()?;
     if !output.status.success() {
-        return Err(CompilerError::CargoFailed {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+        let raw = String::from_utf8_lossy(&output.stderr);
+        let main_hint = runner.main_rs_path.display().to_string();
+        let stderr = generated.source_map.rewrite_compiler_stderr(
+            &raw,
+            &[main_hint.as_str(), "src/main.rs"],
+            &parsed.source,
+            &orig_label,
+        );
+        return Err(CompilerError::CargoFailed { stderr });
     }
 
     Ok(generated)
@@ -102,8 +116,9 @@ pub fn build_file(
     input_path: &Path,
     options: &BuildOptions,
 ) -> Result<CompileResult, CompilerError> {
-    let (_, generated) = parse_and_translate(input_path)?;
+    let (parsed, generated) = parse_and_translate(input_path)?;
     let edition = options.edition.as_deref().unwrap_or("2024");
+    let orig_label = input_path.display().to_string();
 
     let output_binary = match &options.output {
         Some(path) => path.clone(),
@@ -120,10 +135,19 @@ pub fn build_file(
         let temp = TempDir::new("spy-build")?;
         let src_file = temp.path().join(source_filename(input_path));
         fs::write(&src_file, &generated.rust_source)?;
-        compile_with_rustc(&rustc, &src_file, &output_binary, options.release, edition)?;
+        compile_with_rustc(
+            &rustc,
+            &src_file,
+            &output_binary,
+            options.release,
+            edition,
+            &generated,
+            &parsed.source,
+            &orig_label,
+        )?;
     } else {
         let runner = prepare_python_cargo_project(input_path, &generated, edition)?;
-        let built_bin = runner.build(options.release)?;
+        let built_bin = runner.build(options.release, &generated, &parsed.source, &orig_label)?;
         fs::copy(&built_bin, &output_binary)?;
     }
 
@@ -140,8 +164,9 @@ pub fn run_file(
     options: &BuildOptions,
     program_args: &[String],
 ) -> Result<i32, CompilerError> {
-    let (_, generated) = parse_and_translate(input_path)?;
+    let (parsed, generated) = parse_and_translate(input_path)?;
     let edition = options.edition.as_deref().unwrap_or("2024");
+    let orig_label = input_path.display().to_string();
 
     if !generated.requires_python_runtime {
         let rustc = require_rustc()?;
@@ -154,13 +179,22 @@ pub fn run_file(
         let bin_path = temp.path().join(bin_name);
         fs::write(&src_file, &generated.rust_source)?;
 
-        compile_with_rustc(&rustc, &src_file, &bin_path, options.release, edition)?;
+        compile_with_rustc(
+            &rustc,
+            &src_file,
+            &bin_path,
+            options.release,
+            edition,
+            &generated,
+            &parsed.source,
+            &orig_label,
+        )?;
         let status = Command::new(&bin_path).args(program_args).status()?;
         return Ok(status.code().unwrap_or(1));
     }
 
     let runner = prepare_python_cargo_project(input_path, &generated, edition)?;
-    let built_bin = runner.build(options.release)?;
+    let built_bin = runner.build(options.release, &generated, &parsed.source, &orig_label)?;
     let local_bin = runner.temp_dir.path().join(&runner.pkg_name);
     fs::copy(&built_bin, &local_bin)?;
 
@@ -178,6 +212,7 @@ struct PreparedCargoRunner {
     temp_dir: TempDir,
     cargo_path: PathBuf,
     manifest_path: PathBuf,
+    main_rs_path: PathBuf,
     target_dir: PathBuf,
     pkg_name: String,
     py_env: PythonBuildEnv,
@@ -201,16 +236,28 @@ impl PreparedCargoRunner {
         cmd
     }
 
-    fn build(&self, release: bool) -> Result<PathBuf, CompilerError> {
+    fn build(
+        &self,
+        release: bool,
+        generated: &GeneratedArtifact,
+        original_source: &str,
+        orig_label: &str,
+    ) -> Result<PathBuf, CompilerError> {
         let mut cmd = self.cargo_command("build");
         if release {
             cmd.arg("--release");
         }
         let output = cmd.output()?;
         if !output.status.success() {
-            return Err(CompilerError::CargoFailed {
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let main_hint = self.main_rs_path.display().to_string();
+            let stderr = generated.source_map.rewrite_compiler_stderr(
+                &raw,
+                &[main_hint.as_str(), "src/main.rs"],
+                original_source,
+                orig_label,
+            );
+            return Err(CompilerError::CargoFailed { stderr });
         }
         let profile = if release { "release" } else { "debug" };
         Ok(self.target_dir.join(profile).join(&self.pkg_name))
@@ -230,7 +277,8 @@ fn prepare_python_cargo_project(
     let temp_dir = TempDir::new("spy-cargo")?;
     let src_dir = temp_dir.path().join("src");
     fs::create_dir_all(&src_dir)?;
-    fs::write(src_dir.join("main.rs"), &generated.rust_source)?;
+    let main_rs_path = src_dir.join("main.rs");
+    fs::write(&main_rs_path, &generated.rust_source)?;
 
     let pkg_name = sanitize_package_name(input_path);
     let runtime_escaped = toml_string(&spy_runtime_dir.display().to_string());
@@ -264,6 +312,7 @@ fn prepare_python_cargo_project(
         temp_dir,
         cargo_path,
         manifest_path,
+        main_rs_path,
         target_dir,
         pkg_name,
         py_env,
@@ -392,12 +441,16 @@ fn require_cargo() -> Result<PathBuf, CompilerError> {
         .ok_or(CompilerError::MissingCargo)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_with_rustc(
     rustc: &Path,
     source_path: &Path,
     output_path: &Path,
     release: bool,
     edition: &str,
+    generated: &GeneratedArtifact,
+    original_source: &str,
+    orig_label: &str,
 ) -> Result<(), CompilerError> {
     let mut cmd = Command::new(rustc);
     cmd.arg("--edition").arg(edition);
@@ -406,9 +459,15 @@ fn compile_with_rustc(
     }
     let output = cmd.arg(source_path).arg("-o").arg(output_path).output()?;
     if !output.status.success() {
-        return Err(CompilerError::RustcFailed {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+        let raw = String::from_utf8_lossy(&output.stderr);
+        let src_hint = source_path.display().to_string();
+        let stderr = generated.source_map.rewrite_compiler_stderr(
+            &raw,
+            &[src_hint.as_str()],
+            original_source,
+            orig_label,
+        );
+        return Err(CompilerError::RustcFailed { stderr });
     }
     Ok(())
 }
