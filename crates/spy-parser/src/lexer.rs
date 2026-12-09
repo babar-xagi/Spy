@@ -15,6 +15,10 @@ pub enum TokenKind {
     // Keywords
     #[token("as")]
     KwAs,
+    #[token("async")]
+    KwAsync,
+    #[token("unsafe")]
+    KwUnsafe,
     #[token("fn")]
     KwFn,
     #[token("let")]
@@ -195,12 +199,19 @@ pub enum SingleQuoteKind {
     Lifetime,
 }
 
-/// A token paired with its source text slice and byte span.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A zero-copy token storing its kind and byte span into the source buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
-    pub lexeme: String,
     pub span: Span,
+}
+
+impl Token {
+    /// Slices the token's exact text from the original source buffer.
+    #[inline]
+    pub fn lexeme<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.span.start..self.span.end]
+    }
 }
 
 fn skip_block_comment(lex: &mut Lexer<'_, TokenKind>) -> logos::Skip {
@@ -273,7 +284,6 @@ fn try_consume_char_body(remainder: &str) -> Option<usize> {
         return None;
     }
     if bytes[0] == b'\\' {
-        // Simple escape or hex/unicode escape ending in closing quote.
         let mut i = 2usize;
         if bytes.len() < 3 {
             return None;
@@ -340,10 +350,10 @@ fn lex_byte_char(lex: &mut Lexer<'_, TokenKind>) -> Option<SingleQuoteKind> {
     Some(SingleQuoteKind::CharLit)
 }
 
-/// Tokenizes a `.rs` source string into tokens with spans.
+/// Tokenizes a `.rs` source string into zero-copy tokens with byte spans.
 pub fn tokenize(source: &str) -> Result<(Vec<Token>, LineIndex), ParseError> {
     let line_index = LineIndex::new(source);
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(source.len() / 6);
     let mut lexer = TokenKind::lexer(source);
 
     while let Some(next) = lexer.next() {
@@ -352,11 +362,7 @@ pub fn tokenize(source: &str) -> Result<(Vec<Token>, LineIndex), ParseError> {
         match next {
             Ok(TokenKind::BlockCommentSkip) => {}
             Ok(kind) => {
-                tokens.push(Token {
-                    kind,
-                    lexeme: lexer.slice().to_owned(),
-                    span,
-                });
+                tokens.push(Token { kind, span });
             }
             Err(()) => {
                 let location: Location = line_index.location(span.start);

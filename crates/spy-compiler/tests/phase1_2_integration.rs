@@ -59,7 +59,7 @@ fn reports_helpful_import_error_for_missing_python_package() {
 use python::spy_nonexistent_package_999 as missing;
 
 fn main() {
-    let _ = missing;
+    let _ = missing.name();
 }
 "#;
     std::fs::write(&temp_src, src).unwrap();

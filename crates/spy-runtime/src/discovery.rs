@@ -76,6 +76,16 @@ print("SHARED=" + str(sysconfig.get_config_var("Py_ENABLE_SHARED") or 0))
 
 /// Discovers Python installations available on the host system.
 pub fn discover_python_installations() -> Vec<PythonInstallation> {
+    discover_internal(false)
+}
+
+/// Discovers Python installations, returning early when an explicit override
+/// (`PYO3_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`) yields a valid linkable interpreter.
+pub fn discover_python_priority() -> Vec<PythonInstallation> {
+    discover_internal(true)
+}
+
+fn discover_internal(stop_on_explicit_env: bool) -> Vec<PythonInstallation> {
     let candidates = collect_python_candidates();
     let mut seen_canonical = HashSet::new();
     let mut discovered = Vec::new();
@@ -88,7 +98,16 @@ pub fn discover_python_installations() -> Vec<PythonInstallation> {
             continue;
         }
         if let Some(info) = probe_python_executable(source, path) {
+            let is_explicit_ready = stop_on_explicit_env
+                && matches!(
+                    info.source,
+                    PythonSource::Pyo3Env | PythonSource::VirtualEnv | PythonSource::CondaEnv
+                )
+                && info.linkable_libpython.is_some();
             discovered.push(info);
+            if is_explicit_ready {
+                break;
+            }
         }
     }
 

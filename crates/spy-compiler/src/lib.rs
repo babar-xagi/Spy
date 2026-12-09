@@ -3,10 +3,11 @@ pub mod pipeline;
 
 pub use env::{
     detect_native_toolchains, detect_platform, detect_rust_toolchain, inspect_environment,
-    EnvironmentReport, NativeToolchains, PlatformInfo, RustToolchain, ToolInfo,
+    inspect_python_build_environment, EnvironmentReport, NativeToolchains, PlatformInfo,
+    RustToolchain, ToolInfo,
 };
 pub use pipeline::{
-    build_file, check_file, parse_and_translate, run_file, BuildOptions, CompileResult,
+    build_file, check_file, parse_and_translate, parse_file, run_file, BuildOptions, CompileResult,
 };
 
 use std::path::PathBuf;

@@ -119,7 +119,7 @@ Recommended order
 
 
 
-### **Phase 0 — Project foundation**
+### **Phase 0 — Project foundation** ✅ Done
 
 Estimated: 3–5 days
 
@@ -153,7 +153,7 @@ spy/
 
 **Deliverable:** SPY CLI successfully runs a simple Rust program.
 
-### **Phase 1 — Python runtime integration**
+### **Phase 1 — Python runtime integration** ✅ Done
 
 Estimated: 1–2 weeks
 
@@ -194,7 +194,7 @@ fn main() -> PyResult<()> {
 
 **Deliverable:** Rust can import and execute Python modules.
 
-### **Phase 2 — Python import syntax**
+### **Phase 2 — Python import syntax** ✅ Done
 
 Estimated: 1 week
 
@@ -220,7 +220,7 @@ Tasks:
 
 **Deliverable:** Python imports work inside `.rs` files through SPY.
 
-### **Phase 3 — Python object system**
+### **Phase 3 — Python object system** ✅ Done
 
 Estimated: 2 weeks
 
@@ -253,7 +253,7 @@ Important design decision: Python calls runtime errors de sakti hain. SPY ko err
 
 **Deliverable:** Python objects and methods work naturally in Rust source files.
 
-### **Phase 4 — Custom SPY parser**
+### **Phase 4 — Custom SPY parser** ✅ Done
 
 Estimated: 3–5 weeks
 
@@ -290,7 +290,7 @@ Parser ko identify karna hoga:
 
 **Deliverable:** SPY can parse the desired mixed syntax.
 
-### **Phase 5 — SPY code generator**
+### **Phase 5 — SPY code generator** 🔜 Next
 
 Estimated: 3–5 weeks
 

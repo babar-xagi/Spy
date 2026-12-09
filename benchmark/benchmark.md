@@ -1,6 +1,6 @@
-# 📊 SPY vs CPython 3.15 — Benchmark Report (Phases 0–2)
+# 📊 SPY vs CPython 3.15 — Benchmark Report (Phases 0–4)
 
-Comprehensive performance, memory, startup, and build-time comparison between **CPython 3.15.2** 🐍 and **SPY (Super Python, Phases 0–2)** 🦀 measured directly on the host environment.
+Comprehensive performance, memory, startup, parser, and build-time comparison between **CPython 3.15.2** 🐍 and **SPY (Super Python, Phases 0–4)** 🦀 measured directly on the host environment.
 
 ---
 
@@ -10,14 +10,14 @@ Comprehensive performance, memory, startup, and build-time comparison between **
 | --- | --- |
 | **OS / Kernel** | Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`, Ubuntu WSL2, glibc `2.43`) |
 | **CPU** | Intel Core `i5-10210U` @ `1.60GHz` (8 logical cores) |
-| **Rust Toolchain** | `rustc 1.100.0` (`0ef1bc386`), `pyo3 0.30.1` |
+| **Rust Toolchain** | `rustc 1.100.1` (`20ddd0171`), `pyo3 0.30.1` |
 | **Python Runtime** | `Python 3.15.2` (`/home/xagi/.local/bin/python3.15`, shared `libpython3.15.so`) |
 | **SPY Build Profile** | Release (`--release` via `target/release/spy`) |
 | **Measurement Harness** | [run_benchmarks.py](run_benchmarks.py) using monotonic `time.perf_counter_ns()` and Linux `os.wait4` (`ru_maxrss` Peak RSS) |
 
 - ✅ Every CPython vs SPY runtime case verifies identical `stdout` checksums/JSON output across all runs.
 - 🔥 Warmup iterations precede measured iterations in every runtime benchmark.
-- 🏗️ Build metrics cover both pure-Rust (`rustc`) and Python-enabled (`cargo` + `spy-runtime` + `pyo3`) compilation paths, including cold vs warm `CARGO_TARGET_DIR` cache.
+- 🏗️ Build metrics cover pure-Rust (`rustc`), Python-enabled (`cargo` + `spy-runtime` + `pyo3`) cold/warm compilation paths, and Phase 4 mixed AST parsing (`spy ast`).
 
 ---
 
@@ -25,20 +25,22 @@ Comprehensive performance, memory, startup, and build-time comparison between **
 
 | Benchmark | SPY (Median) | CPython 3.15 (Median) | Speedup vs CPython | Peak RSS (SPY / CPython) |
 | --- | ---: | ---: | ---: | ---: |
-| ⚡ **Startup (pure Rust)** | `2.19 ms` | `20.32 ms` | **9.27x faster** | `11.41 MiB` / `11.87 MiB` |
-| 🐍 **Startup (embedded CPython)** | `19.33 ms` | `20.32 ms` | **1.05x faster** | `16.12 MiB` / `11.87 MiB` |
-| 🧮 **Prime Count (`< 150,000`)** | `25.47 ms` | `150.59 ms` | **5.91x faster** | `16.02 MiB` / `11.67 MiB` |
-| 🔗 **100k `math.sqrt` (batched GIL)** | `28.56 ms` | `28.05 ms` | **0.98x (on par)** | `16.03 MiB` / `11.86 MiB` |
-| 🐢 **100k `math.sqrt` (`LazyPyModule` per-call)** | `60.19 ms` | `28.05 ms` | **0.47x (2.15x slower)** | `16.05 MiB` / `11.86 MiB` |
-| 🚀 **Mixed: 200k Collatz + `json.dumps`** | `55.52 ms` | `1,596.10 ms` | **28.75x faster** | `17.51 MiB` / `13.10 MiB` |
+| ⚡ **Startup (pure Rust)** | `2.29 ms` | `21.17 ms` | **9.26x faster** | `13.57 MiB` / `13.57 MiB` |
+| 🐍 **Startup (embedded CPython)** | `19.62 ms` | `21.17 ms` | **1.08x faster** | `15.96 MiB` / `13.57 MiB` |
+| 🧮 **Prime Count (`< 150,000`)** | `29.50 ms` | `149.74 ms` | **5.08x faster** | `15.96 MiB` / `13.58 MiB` |
+| 🚀 **Mixed: 200k Collatz + `json.dumps`** | `64.65 ms` | `1,645.70 ms` | **25.46x faster** | `18.84 MiB` / `14.34 MiB` |
+| 🧩 **10k Nested Dicts (`SpyRuntime::session`)** | `26.39 ms` | `36.31 ms` | **1.38x faster** | `19.16 MiB` / `14.48 MiB` |
+| 🧩 **10k Nested Dicts (`SpyObject` chained)** | `29.23 ms` | `36.31 ms` | **1.24x faster** | `19.28 MiB` / `14.48 MiB` |
+| 🔗 **100k `math.sqrt` (`with_gil` batched)** | `26.24 ms` | `27.43 ms` | **1.05x faster** | `16.07 MiB` / `13.58 MiB` |
+| ⚡ **100k `math.sqrt` (`SpyCallable` bound)** | `31.87 ms` | `27.43 ms` | **0.86x** | `16.02 MiB` / `13.58 MiB` |
+| 📦 **100k `math.sqrt` (`LazyPyModule PyOnceLock`)** | `44.57 ms` | `27.43 ms` | **0.62x** | `16.06 MiB` / `13.58 MiB` |
+| 🔍 **Phase 4 Parser (`spy ast mixed_syntax.rs`)** | `2.91 ms` | — | **Zero-copy AST parse** | `13.59 MiB` |
 
 ---
 
 ## ⚡ 3. Execution Speed Benchmarks
 
 ### 3.1 Compute & Mixed Rust/Python Workloads
-
-Both workloads run end-to-end as standalone processes (including CPython initialization for SPY's Python-linked binaries):
 
 - **Prime Count (`< 150,000`)**: [cases/compute_loop.rs](cases/compute_loop.rs) vs [cases/compute_loop.py](cases/compute_loop.py) — trial division counting `13848` primes.
 - **Mixed Collatz + `json.dumps` (`200,000`)**: [cases/mixed_workload.rs](cases/mixed_workload.rs) vs [cases/mixed_workload.py](cases/mixed_workload.py) — computes `22,938,602` total steps across `1..=200,000` (max `382`), then serializes via Python's `json.dumps(..., sort_keys=True)`.
@@ -48,64 +50,67 @@ xychart-beta
     title "Compute and Mixed Workloads - Median Time in ms (Lower is Better)"
     x-axis ["Primes SPY", "Primes CPython", "Mixed SPY", "Mixed CPython"]
     y-axis "Median Wall Time (ms)" 0 --> 1700
-    bar [25.47, 150.59, 55.52, 1596.10]
+    bar [29.50, 149.74, 64.65, 1645.70]
 ```
 
 ```text
 Prime Count (< 150k) — lower is better:
-  SPY (native Rust)   | ███░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   25.47 ms  (5.91x faster)
-  CPython 3.15        | ████████████████████░░░░░░░░░░░░  150.59 ms
+  SPY (native Rust)   | ██████░░░░░░░░░░░░░░░░░░░░░░░░░░   29.50 ms  (5.08x faster)
+  CPython 3.15        | ████████████████████████████████  149.74 ms
 
 Mixed Workload (200k Collatz + Python json.dumps) — lower is better:
-  SPY (Rust + json)   | █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   55.52 ms  (28.75x faster)
-  CPython 3.15        | ████████████████████████████████ 1596.10 ms
+  SPY (Rust + json)   | █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   64.65 ms  (25.46x faster)
+  CPython 3.15        | ████████████████████████████████ 1645.70 ms
 ```
 
 | Case | Runs | Min (ms) | Median (ms) | Mean (ms) | Max (ms) | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 🦀 **SPY — Prime Count (`< 150k`)** | 7 | `24.96` | `25.47` | `25.87` | `27.38` | `16,404 KiB` (`16.02 MiB`) |
-| 🐍 **CPython 3.15 — Prime Count (`< 150k`)** | 5 | `146.30` | `150.59` | `151.03` | `157.31` | `11,948 KiB` (`11.67 MiB`) |
-| 🚀 **SPY — Mixed Collatz (`200k`) + `json.dumps`** | 7 | `50.00` | `55.52` | `55.47` | `62.21` | `17,928 KiB` (`17.51 MiB`) |
-| 🐍 **CPython 3.15 — Mixed Collatz (`200k`) + `json.dumps`** | 5 | `1,554.94` | `1,596.10` | `1,604.50` | `1,670.33` | `13,412 KiB` (`13.10 MiB`) |
-
-> [!NOTE]
-> Because SPY's Python-linked executable spends `~19.3 ms` initializing embedded CPython, subtracting startup shows the actual Rust prime-count compute loop runs in `~6.1 ms` vs `~130.3 ms` in CPython, and the Collatz compute loop runs in `~36.2 ms` vs `~1,575.8 ms`.
+| 🦀 **SPY — Prime Count (`< 150k`)** | 7 | `27.76` | `29.50` | `29.99` | `32.61` | `16,340 KiB` (`15.96 MiB`) |
+| 🐍 **CPython 3.15 — Prime Count (`< 150k`)** | 5 | `147.80` | `149.74` | `151.56` | `158.91` | `13,904 KiB` (`13.58 MiB`) |
+| 🚀 **SPY — Mixed Collatz (`200k`) + `json.dumps`** | 7 | `62.64` | `64.65` | `65.14` | `68.67` | `19,296 KiB` (`18.84 MiB`) |
+| 🐍 **CPython 3.15 — Mixed Collatz (`200k`) + `json.dumps`** | 5 | `1,586.99` | `1,645.70` | `1,654.18` | `1,717.67` | `14,688 KiB` (`14.34 MiB`) |
 
 ---
 
-### 3.2 Startup & Python FFI Bridge Overhead (`100,000 × math.sqrt`)
+### 3.2 FFI Bridge (`100k × math.sqrt`) & Phase 3 Object System (`10k` Nested Dicts)
 
-- **Startup**: [cases/startup_pure.rs](cases/startup_pure.rs), [cases/startup_py.rs](cases/startup_py.rs), and [cases/startup_py.py](cases/startup_py.py).
-- **Bridge Calls**: [cases/python_calls.rs](cases/python_calls.rs) (`per-call` via `LazyPyModule::call` vs `batched` via `SpyRuntime::try_with_gil` holding one GIL attach and cached `getattr("sqrt")`) compared against [cases/python_calls.py](cases/python_calls.py).
+- **Bridge Calls**: [cases/python_calls.rs](cases/python_calls.rs) (`per-call` lock-free `PyOnceLock`, `callable` pre-bound `SpyCallable`, and `batched` `SpyRuntime::try_with_gil`) vs [cases/python_calls.py](cases/python_calls.py).
+- **Object System**: [cases/object_system.rs](cases/object_system.rs) (`SpyObject` + `py_dict!` + `SpyResultExt` fluent chaining vs `SpyRuntime::session`) vs [cases/object_system.py](cases/object_system.py) — builds 10,000 nested `{"val": i * 3}` dictionaries and sums all lookups (`total=149985000`).
 
 ```mermaid
 xychart-beta
-    title "Startup and 100k Python Calls - Median Time in ms (Lower is Better)"
-    x-axis ["Start Pure", "Start SPY-Py", "Start CPy", "100k CPy", "100k Batched", "100k PerCall"]
-    y-axis "Median Wall Time (ms)" 0 --> 65
-    bar [2.19, 19.33, 20.32, 28.05, 28.56, 60.19]
+    title "100k Python Calls and 10k Nested Dicts - Median Time in ms (Lower is Better)"
+    x-axis ["100k Batched", "100k CPy", "100k Callable", "100k OnceLock", "10k Session", "10k SpyObj", "10k CPy"]
+    y-axis "Median Wall Time (ms)" 0 --> 50
+    bar [26.24, 27.43, 31.87, 44.57, 26.39, 29.23, 36.31]
 ```
 
 ```text
-Process Startup (15 runs) — lower is better:
-  SPY (pure Rust)          | ███░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   2.19 ms
-  SPY (embedded CPython)   | ██████████████████████████████░░  19.33 ms
-  CPython 3.15             | ████████████████████████████████  20.32 ms
-
 100,000 × math.sqrt() Calls (5 runs) — lower is better:
-  CPython 3.15 (local)     | ███████████████░░░░░░░░░░░░░░░░░  28.05 ms
-  SPY (with_gil batched)   | ███████████████░░░░░░░░░░░░░░░░░  28.56 ms  (within 2% of CPython)
-  SPY (LazyPyModule loop)  | ████████████████████████████████  60.19 ms  (+320 ns/call bridge cost)
+  SPY (with_gil batched)        | ███████████████████░░░░░░░░░░░░░  26.24 ms  (1.05x vs CPython)
+  CPython 3.15 (local sqrt)     | ████████████████████░░░░░░░░░░░░  27.43 ms
+  SPY (SpyCallable bound)       | ███████████████████████░░░░░░░░░  31.87 ms  (no getattr per call)
+  SPY (LazyPyModule PyOnceLock) | ████████████████████████████████  44.57 ms  (down from 60.19 ms in Phase 2)
+
+10,000 Nested Dicts Create + Lookup (5 runs) — lower is better:
+  SPY (SpyRuntime::session)     | ███████████████████████░░░░░░░░░  26.39 ms  (1.38x faster)
+  SPY (SpyObject chained)       | ██████████████████████████░░░░░░  29.23 ms  (1.24x faster)
+  CPython 3.15                  | ████████████████████████████████  36.31 ms
 ```
 
 | Case | Runs | Min (ms) | Median (ms) | Mean (ms) | Max (ms) | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ⚡ **SPY — Pure Rust Startup** | 15 | `1.98` | `2.19` | `2.27` | `2.78` | `11,684 KiB` (`11.41 MiB`) |
-| 🐍 **SPY — Embedded CPython Startup** | 15 | `18.65` | `19.33` | `19.45` | `20.97` | `16,504 KiB` (`16.12 MiB`) |
-| 🐍 **CPython 3.15 Startup** | 15 | `18.68` | `20.32` | `20.48` | `22.77` | `12,152 KiB` (`11.87 MiB`) |
-| 🐢 **SPY — 100k `math.sqrt` (`LazyPyModule` per-call)** | 5 | `58.14` | `60.19` | `60.45` | `62.85` | `16,436 KiB` (`16.05 MiB`) |
-| 🔗 **SPY — 100k `math.sqrt` (`SpyRuntime::with_gil` batched)** | 5 | `27.65` | `28.56` | `28.81` | `30.63` | `16,416 KiB` (`16.03 MiB`) |
-| 🐍 **CPython 3.15 — 100k `math.sqrt` (local binding)** | 5 | `27.27` | `28.05` | `28.75` | `31.45` | `12,140 KiB` (`11.86 MiB`) |
+| ⚡ **SPY — Pure Rust Startup** | 15 | `2.14` | `2.29` | `2.35` | `2.80` | `13,896 KiB` (`13.57 MiB`) |
+| 🐍 **SPY — Embedded CPython Startup** | 15 | `18.26` | `19.62` | `19.91` | `23.19` | `16,344 KiB` (`15.96 MiB`) |
+| 🐍 **CPython 3.15 Startup** | 15 | `18.97` | `21.17` | `21.08` | `23.09` | `13,900 KiB` (`13.57 MiB`) |
+| 🔗 **SPY — 100k `math.sqrt` (`with_gil` batched)** | 5 | `25.43` | `26.24` | `26.24` | `26.91` | `16,456 KiB` (`16.07 MiB`) |
+| 🐍 **CPython 3.15 — 100k `math.sqrt` (local)** | 5 | `26.52` | `27.43` | `27.60` | `28.79` | `13,908 KiB` (`13.58 MiB`) |
+| ⚡ **SPY — 100k `math.sqrt` (`SpyCallable`)** | 5 | `31.22` | `31.87` | `32.06` | `33.24` | `16,404 KiB` (`16.02 MiB`) |
+| 📦 **SPY — 100k `math.sqrt` (`PyOnceLock`)** | 5 | `44.29` | `44.57` | `44.93` | `46.87` | `16,444 KiB` (`16.06 MiB`) |
+| 🧩 **SPY — 10k Dicts (`SpyRuntime::session`)** | 5 | `26.36` | `26.39` | `26.58` | `26.95` | `19,616 KiB` (`19.16 MiB`) |
+| 🧩 **SPY — 10k Dicts (`SpyObject` chained)** | 5 | `28.92` | `29.23` | `29.50` | `30.83` | `19,744 KiB` (`19.28 MiB`) |
+| 🐍 **CPython 3.15 — 10k Dicts** | 5 | `30.33` | `36.31` | `37.11` | `47.86` | `14,828 KiB` (`14.48 MiB`) |
+| 🔍 **SPY — Phase 4 Parser (`spy ast mixed_syntax.rs`)** | 15 | `2.54` | `2.91` | `3.10` | `4.20` | `13,912 KiB` (`13.59 MiB`) |
 
 ---
 
@@ -114,22 +119,12 @@ Process Startup (15 runs) — lower is better:
 ```mermaid
 xychart-beta
     title "Runtime Peak Memory Footprint - Max RSS in MiB (Lower is Better)"
-    x-axis ["Start Pure", "Start CPy", "Start SPY-Py", "Primes CPy", "Primes SPY", "Mixed CPy", "Mixed SPY"]
-    y-axis "Peak RSS (MiB)" 0 --> 20
-    bar [11.41, 11.87, 16.12, 11.67, 16.02, 13.10, 17.51]
+    x-axis ["Start Pure", "Start CPy", "Start SPY-Py", "10k Dicts CPy", "10k Dicts SPY", "Mixed CPy", "Mixed SPY"]
+    y-axis "Peak RSS (MiB)" 0 --> 22
+    bar [13.57, 13.57, 15.96, 14.48, 19.28, 14.34, 18.84]
 ```
 
-```text
-Peak RSS (MiB) — lower is better:
-  SPY (pure Rust startup)      | ████████████████████░░░░░░░░░░  11.41 MiB
-  CPython 3.15 (startup)       | █████████████████████░░░░░░░░░  11.87 MiB
-  CPython 3.15 (mixed Collatz) | ███████████████████████░░░░░░░  13.10 MiB
-  SPY (embedded Py startup)    | ████████████████████████████░░  16.12 MiB  (+4.25 MiB vs CPython)
-  SPY (mixed Collatz + json)   | ██████████████████████████████  17.51 MiB  (+4.41 MiB vs CPython)
-```
-
-- Embedding CPython inside a SPY binary adds a consistent `~4.2–4.4 MiB` RSS baseline over standalone `python3.15` due to mapping both the native Rust/PyO3 binary and `libpython3.15.so`.
-- Peak RSS remains essentially flat (`~16.0–17.5 MiB`) across compute and FFI loops.
+- Embedding CPython inside a SPY binary adds `~2.4–4.8 MiB` RSS over standalone `python3.15` (`15.96–19.28 MiB` vs `13.57–14.48 MiB`) due to mapping both the native Rust/PyO3 executable and `libpython3.15.so`.
 
 ---
 
@@ -137,35 +132,31 @@ Peak RSS (MiB) — lower is better:
 
 ```mermaid
 xychart-beta
-    title "SPY Build and Check Latency in ms (Lower is Better)"
-    x-axis ["Check Pure", "Build Pure Dbg", "Build Pure Rel", "Build Py Warm Dbg", "Build Py Warm Rel", "Check Py", "Build Py Cold"]
-    y-axis "Wall Time (ms)" 0 --> 13000
-    bar [75.3, 143.6, 144.6, 401.0, 394.6, 3860.5, 12394.8]
+    title "SPY Build, Check, and Parse Latency in ms (Lower is Better)"
+    x-axis ["AST Parse", "Check Pure", "Build Pure", "Check Py Warm", "Build Py Dbg", "Build Py Rel", "Build Py Cold"]
+    y-axis "Wall Time (ms)" 0 --> 12500
+    bar [2.91, 73.1, 147.2, 204.9, 359.7, 456.3, 12251.2]
 ```
 
-| Build Step | Wall Time | Peak Build RSS | Output Binary Size |
+| Build / Frontend Step | Wall Time | Peak Build RSS | Output Binary Size |
 | --- | ---: | ---: | ---: |
-| 🔍 `spy check` (pure Rust, `rustc`) | `75.3 ms` | `69,792 KiB` (`68.2 MiB`) | — |
-| 🛠️ `spy build` debug (pure Rust, `rustc`) | `143.6 ms` | `87,264 KiB` (`85.2 MiB`) | `4,493,232 B` (`4.28 MiB`) |
-| 📦 `spy build --release` (pure Rust, `rustc`) | `144.6 ms` | `89,156 KiB` (`87.1 MiB`) | `4,492,400 B` (`4.28 MiB`) |
-| ❄️ `spy build --release` (Python, **cold cache**) | `12,394.8 ms` (`12.39 s`) | `415,484 KiB` (`405.7 MiB`) | `613,672 B` (`599.3 KiB`) |
-| 🔍 `spy check` (Python, warm cache metadata) | `3,860.5 ms` (`3.86 s`) | `332,528 KiB` (`324.7 MiB`) | — |
-| 🔥 `spy build` debug (Python, **warm cache**) | `401.0 ms` | `131,668 KiB` (`128.6 MiB`) | `9,927,832 B` (`9.47 MiB`) |
-| 🚀 `spy build --release` (Python, **warm cache**) | `394.6 ms` | `122,816 KiB` (`119.9 MiB`) | `613,672 B` (`599.3 KiB`) |
-
-> [!TIP]
-> Because `spy-compiler` shares `CARGO_TARGET_DIR` across Python-enabled builds, `pyo3` + `spy-runtime` are compiled once (`~12.4 s` cold), and subsequent incremental debug or release builds finish in `~0.40 s` while producing compact `599 KiB` release executables.
+| 🔍 `spy ast examples/mixed_syntax.rs` (Phase 4 parser) | `2.9 ms` | `13,912 KiB` (`13.59 MiB`) | — |
+| 🔍 `spy check` (pure Rust, `rustc`) | `73.1 ms` | `70,184 KiB` (`68.5 MiB`) | — |
+| 🛠️ `spy build` debug (pure Rust, `rustc`) | `140.2 ms` | `87,468 KiB` (`85.4 MiB`) | `4,493,208 B` (`4.28 MiB`) |
+| 📦 `spy build --release` (pure Rust, `rustc`) | `147.2 ms` | `88,556 KiB` (`86.5 MiB`) | `4,492,368 B` (`4.28 MiB`) |
+| ❄️ `spy build --release` (Python, **cold cache**) | `12,251.2 ms` (`12.25 s`) | `408,084 KiB` (`398.5 MiB`) | `622,072 B` (`607.5 KiB`) |
+| 🔍 `spy check` (Python, **warm cache**) | `204.9 ms` | `99,188 KiB` (`96.9 MiB`) | — |
+| 🔥 `spy build` debug (Python, **warm cache**) | `359.7 ms` | `133,496 KiB` (`130.4 MiB`) | `10,188,560 B` (`9.72 MiB`) |
+| 🚀 `spy build --release` (Python, **warm cache**) | `456.3 ms` | `133,764 KiB` (`130.6 MiB`) | `622,072 B` (`607.5 KiB`) |
 
 ---
 
-## 🎯 6. Key Findings & Roadmap Takeaways
+## 🎯 6. Key Findings (Phase 2 → Phases 3–4 Improvements)
 
-1. 🚀 **Massive wins when moving loops into native Rust**: Pure integer/algorithmic loops inside Python-linked SPY executables beat CPython 3.15 by **5.91x** on short tasks (`25.47 ms` vs `150.59 ms`) and **28.75x** on mixed Collatz + JSON (`55.52 ms` vs `1,596.10 ms`).
-2. 🔗 **GIL batching eliminates per-call bridge regression**: Calling `math.sqrt` `100,000` times inside one `SpyRuntime::try_with_gil` scope with a cached attribute (`28.56 ms`) matches CPython's local loop (`28.05 ms`), whereas per-iteration `LazyPyModule::call` (`60.19 ms`) pays `~320 ns/call` for mutex module lookup + GIL re-attach + `getattr`.
-3. 🛠️ **Direct optimization priorities for Phases 5 & 9**:
-   - Lower loop-level Python calls inside a single GIL region wherever possible (matching `SpyRuntime::try_with_gil`).
-   - Replace per-call `Mutex<HashMap>` lookups in `LazyPyModule` with `OnceLock<Py<PyModule>>` / cached attribute handles so per-call dispatch avoids mutex contention.
-4. ⚡ **Fast warm builds & compact release binaries**: Warm `spy build --release` compiles Python-linked `.rs` programs in `~395 ms` to `~599 KiB` binaries with embedded `rpath`.
+1. ⚡ **Lock-free `PyOnceLock` + `SpyCallable` slashed bridge latency**: Per-call `LazyPyModule::call` dropped from `60.19 ms` (Phase 2 mutex lookup) to `44.57 ms`, pre-bound `SpyCallable` runs in `31.87 ms`, and batched `SpyRuntime::try_with_gil` (`26.24 ms`) slightly beats CPython 3.15's local `sqrt` loop (`27.43 ms`).
+2. 🧩 **Phase 3 object system beats CPython on 10k nested dicts**: Both `SpyRuntime::session` (`26.39 ms`, **1.38x**) and fluent `SpyObject` + `py_dict!` (`29.23 ms`, **1.24x**) beat CPython 3.15 (`36.31 ms`).
+3. 🔍 **Zero-copy Phase 4 parser runs in `< 3 ms`**: Parsing [examples/mixed_syntax.rs](../examples/mixed_syntax.rs) into a full mixed Rust/Python AST (imports, functions, dicts, lists, slices, kwargs, and scope bindings) completes end-to-end via `spy ast` in `2.91 ms`.
+4. 🛠️ **Fast-path Python discovery accelerated warm checks**: Warm `spy check` on Python-enabled `.rs` files completes in `204.9 ms`, and warm `spy build --release` produces a `607.5 KiB` executable in `456.3 ms`.
 
 ---
 

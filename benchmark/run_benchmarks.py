@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark suite comparing CPython 3.15 and SPY (Phases 0-2)."""
+"""Reproducible benchmark suite comparing CPython 3.15 and SPY (Phases 0-4)."""
 
 from __future__ import annotations
 
@@ -171,13 +171,17 @@ def main() -> None:
             "binary_bytes": py_cold_rel.stat().st_size,
         })
 
-        # Warm target cache: prime debug + release once so incremental timings reflect warm edits.
+        # Warm target cache: prime debug, release, and check once so incremental timings reflect warm edits.
         run_measured(
             [spy_bin, "build", str(CASES / "startup_py.rs"), "-o", str(py_warm_dbg)],
             env={"SPY_TARGET_DIR": str(warm_target)},
         )
         run_measured(
             [spy_bin, "build", str(CASES / "startup_py.rs"), "--release", "-o", str(py_warm_rel)],
+            env={"SPY_TARGET_DIR": str(warm_target)},
+        )
+        run_measured(
+            [spy_bin, "check", str(CASES / "startup_py.rs")],
             env={"SPY_TARGET_DIR": str(warm_target)},
         )
 
@@ -216,7 +220,14 @@ def main() -> None:
 
         # Build all runtime benchmark binaries in --release using warm_target
         bins: dict[str, Path] = {}
-        for name in ["startup_pure", "startup_py", "compute_loop", "python_calls", "mixed_workload"]:
+        for name in [
+            "startup_pure",
+            "startup_py",
+            "compute_loop",
+            "python_calls",
+            "object_system",
+            "mixed_workload",
+        ]:
             out_bin = tmp_path / name
             subprocess.run(
                 [spy_bin, "build", str(CASES / f"{name}.rs"), "--release", "-o", str(out_bin)],
@@ -242,13 +253,28 @@ def main() -> None:
         )
 
         bridge_results = [
-            bench_series("SPY (LazyPyModule per-call)", [str(bins["python_calls"]), "per-call"], warmups=1, runs=5),
+            bench_series("SPY (LazyPyModule PyOnceLock)", [str(bins["python_calls"]), "per-call"], warmups=1, runs=5),
+            bench_series("SPY (SpyCallable bound)", [str(bins["python_calls"]), "callable"], warmups=1, runs=5),
             bench_series("SPY (SpyRuntime::with_gil batched)", [str(bins["python_calls"]), "batched"], warmups=1, runs=5),
             bench_series("CPython 3.15 (local sqrt)", [str(PYTHON_EXE), str(CASES / "python_calls.py")], warmups=1, runs=5),
         ]
         assert (
-            bridge_results[0]["stdout"] == bridge_results[1]["stdout"] == bridge_results[2]["stdout"]
+            bridge_results[0]["stdout"]
+            == bridge_results[1]["stdout"]
+            == bridge_results[2]["stdout"]
+            == bridge_results[3]["stdout"]
         ), f"Mismatch: {bridge_results}"
+
+        object_results = [
+            bench_series("SPY (SpyObject chained)", [str(bins["object_system"]), "object"], warmups=1, runs=5),
+            bench_series("SPY (SpyRuntime::session)", [str(bins["object_system"]), "session"], warmups=1, runs=5),
+            bench_series("CPython 3.15", [str(PYTHON_EXE), str(CASES / "object_system.py")], warmups=1, runs=5),
+        ]
+        assert (
+            object_results[0]["stdout"]
+            == object_results[1]["stdout"]
+            == object_results[2]["stdout"]
+        ), f"Mismatch: {object_results}"
 
         mixed_results = [
             bench_series("SPY (Rust compute + Python json)", [str(bins["mixed_workload"])], warmups=2, runs=7),
@@ -257,6 +283,15 @@ def main() -> None:
         assert mixed_results[0]["stdout"] == mixed_results[1]["stdout"], (
             f"Mismatch: {mixed_results[0]['stdout']} vs {mixed_results[1]['stdout']}"
         )
+
+        parser_ast_results = [
+            bench_series(
+                "SPY Phase 4 Parser (spy ast mixed_syntax.rs)",
+                [spy_bin, "ast", str(ROOT / "examples" / "mixed_syntax.rs")],
+                warmups=3,
+                runs=15,
+            ),
+        ]
 
         # Clean temp cargo targets inside tmp_path handled by TemporaryDirectory
         shutil.rmtree(cold_target, ignore_errors=True)
@@ -287,7 +322,9 @@ def main() -> None:
             "startup": startup_results,
             "compute_primes_150k": compute_results,
             "python_calls_100k_sqrt": bridge_results,
+            "object_system_10k_dicts": object_results,
             "mixed_collatz_200k_json": mixed_results,
+            "phase4_parser_ast": parser_ast_results,
         }
 
         out_json = Path(__file__).resolve().parent / "results.json"

@@ -60,7 +60,7 @@ enum Commands {
         #[arg(long)]
         edition: Option<String>,
     },
-    /// Inspect Rust, C/C++/Zig, Python, Linux/WSL, and PyO3 compatibility
+    /// Inspect Rust, C/C++, Python, Linux/WSL, and PyO3 compatibility
     Doctor {
         /// Compile and execute a live CPython C-API embedding probe
         #[arg(long)]
@@ -68,6 +68,11 @@ enum Commands {
     },
     /// Inspect lexed tokens and detected Python imports in a .rs file
     Tokens {
+        /// Path to the .rs source file
+        file: PathBuf,
+    },
+    /// Parse a .rs file with the Phase 4 SPY parser and display its mixed Rust/Python AST
+    Ast {
         /// Path to the .rs source file
         file: PathBuf,
     },
@@ -151,8 +156,24 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Commands::Tokens { file } => {
             let src = std::fs::read_to_string(&file)?;
-            let parsed = spy_parser::parse_source(&src)?;
-            println!("tokens: {}", parsed.tokens.len());
+            let parsed = match spy_parser::parse_source(&src) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        err.format_diagnostic(&src, Some(&file.display().to_string()))
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            println!(
+                "tokens: {} (python_imports={}, python_exprs={}, dicts={}, lists={})",
+                parsed.tokens.len(),
+                parsed.python_imports.len(),
+                parsed.ast.python_exprs.len(),
+                parsed.ast.python_dicts.len(),
+                parsed.ast.python_lists.len()
+            );
             for imp in &parsed.python_imports {
                 let loc = parsed.location_of(imp.span);
                 println!(
@@ -163,8 +184,23 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             for tok in &parsed.tokens {
                 let loc = parsed.location_of(tok.span);
-                println!("  {loc:<8} {:?} `{}`", tok.kind, tok.lexeme);
+                println!("  {loc:<8} {:?} `{}`", tok.kind, tok.lexeme(&src));
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Ast { file } => {
+            let src = std::fs::read_to_string(&file)?;
+            let parsed = match spy_parser::parse_source(&src) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        err.format_diagnostic(&src, Some(&file.display().to_string()))
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            print!("{}", parsed.format_ast());
             Ok(ExitCode::SUCCESS)
         }
         Commands::Emit { file } => {
@@ -176,8 +212,8 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 }
 
 fn print_doctor_report(report: &EnvironmentReport) {
-    println!("SPY Environment Doctor (Phase 0)");
-    println!("================================");
+    println!("SPY Environment Doctor");
+    println!("======================");
     println!(
         "Platform : {}/{} (WSL: {}{}{})",
         report.platform.os,
@@ -207,13 +243,6 @@ fn print_doctor_report(report: &EnvironmentReport) {
     println!("\nNative Toolchains:");
     print_tool("C", report.native.c_compiler.as_ref());
     print_tool("C++", report.native.cpp_compiler.as_ref());
-    if let Some(zig) = &report.native.zig {
-        println!("  zig     : {} ({})", zig.version, zig.path.display());
-    } else if let Some(note) = &report.native.zig_note {
-        println!("  zig     : unavailable ({note})");
-    } else {
-        println!("  zig     : not found");
-    }
 
     println!("\nPython & PyO3 Compatibility:");
     if report.python_reports.is_empty() {

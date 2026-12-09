@@ -16,14 +16,31 @@ pub struct GeneratedArtifact {
 pub enum CodegenError {
     #[error("duplicate Python import binding `{alias}` at {location}")]
     DuplicatePythonAlias { alias: String, location: Location },
+
+    #[error(
+        "{kind} `{snippet}` at {location} was parsed into the Phase 4 AST, but lowering Python-style expressions requires Phase 5 code generation (inspect the AST with `spy ast` or use Phase 3 `SpyObject` / `py_dict!` APIs)"
+    )]
+    UnsupportedPhase4Syntax {
+        kind: &'static str,
+        snippet: String,
+        location: Location,
+    },
 }
 
 /// Translates a parsed SPY unit into valid Rust code backed by `spy_runtime`.
 ///
 /// Pure Rust programs are preserved verbatim so `rustc` diagnostics align 1:1.
-/// Programs with `use python::...;` declarations lower each import into a cached
-/// `spy_runtime::LazyPyModule` constant while preserving line numbers.
+/// Programs with `use python::...;` declarations lower each import into a
+/// static `spy_runtime::LazyPyModule` backed by `PyOnceLock`, preserving line numbers.
 pub fn generate_rust(program: &ParsedProgram) -> Result<GeneratedArtifact, CodegenError> {
+    if let Some(node) = program.ast.phase4_syntax_nodes.first() {
+        return Err(CodegenError::UnsupportedPhase4Syntax {
+            kind: node.kind,
+            snippet: node.snippet.clone(),
+            location: program.location_of(node.span),
+        });
+    }
+
     if program.python_imports.is_empty() {
         return Ok(GeneratedArtifact {
             rust_source: program.source.clone(),
@@ -52,7 +69,7 @@ pub fn generate_rust(program: &ParsedProgram) -> Result<GeneratedArtifact, Codeg
             .map(|imp| {
                 let dotted = imp.dotted_name();
                 format!(
-                    "#[allow(non_upper_case_globals)] const {alias}: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new({dotted:?});",
+                    "#[allow(non_upper_case_globals, dead_code)] static {alias}: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new({dotted:?});",
                     alias = imp.alias,
                 )
             })
@@ -65,19 +82,19 @@ pub fn generate_rust(program: &ParsedProgram) -> Result<GeneratedArtifact, Codeg
     }
 
     if let Some(brace_end) = program.main_body_open_brace {
-        let mut unique_modules = Vec::new();
-        let mut seen_modules = HashSet::new();
-        for imp in &program.python_imports {
-            let dotted = imp.dotted_name();
-            if seen_modules.insert(dotted.clone()) {
-                unique_modules.push(format!("{dotted:?}"));
-            }
+        let top_level_refs: Vec<String> = program
+            .python_imports
+            .iter()
+            .filter(|imp| imp.span.start < brace_end)
+            .map(|imp| format!("&{}", imp.alias))
+            .collect();
+        if !top_level_refs.is_empty() {
+            let preload = format!(
+                " spy_runtime::preload_lazy_or_exit(&[{}]);",
+                top_level_refs.join(", ")
+            );
+            edits.push((Span::new(brace_end, brace_end), preload));
         }
-        let preload = format!(
-            " spy_runtime::preload_or_exit(&[{}]);",
-            unique_modules.join(", ")
-        );
-        edits.push((Span::new(brace_end, brace_end), preload));
     }
 
     let rust_source = apply_edits(&program.source, edits);
@@ -130,21 +147,21 @@ use python::{
 };
 
 fn main() {
-    let _ = (math, json, ospath);
+    let _ = (math.name(), json.name(), ospath.name());
 }
 ";
         let parsed = parse_source(src).unwrap();
         let artifact = generate_rust(&parsed).unwrap();
         assert!(artifact.requires_python_runtime);
+        assert!(artifact.rust_source.contains(
+            "static math: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new(\"math\");"
+        ));
+        assert!(artifact.rust_source.contains(
+            "static ospath: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new(\"os.path\");"
+        ));
         assert!(artifact
             .rust_source
-            .contains("const math: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new(\"math\");"));
-        assert!(artifact
-            .rust_source
-            .contains("const ospath: spy_runtime::LazyPyModule = spy_runtime::LazyPyModule::new(\"os.path\");"));
-        assert!(artifact
-            .rust_source
-            .contains("spy_runtime::preload_or_exit(&[\"math\", \"json\", \"os.path\"]);"));
+            .contains("spy_runtime::preload_lazy_or_exit(&[&math, &json, &ospath]);"));
         assert_eq!(
             src.lines().count(),
             artifact.rust_source.lines().count(),
@@ -158,5 +175,14 @@ fn main() {
         let parsed = parse_source(src).unwrap();
         let err = generate_rust(&parsed).unwrap_err();
         assert!(err.to_string().contains("duplicate Python import binding `m`"));
+    }
+
+    #[test]
+    fn reports_clear_error_for_phase4_python_syntax_before_phase5() {
+        let src = "use python::pandas as pd;\nfn main() {\n    let df = pd.DataFrame({\"A\": [1, 2]});\n    let _ = df;\n}\n";
+        let parsed = parse_source(src).unwrap();
+        let err = generate_rust(&parsed).unwrap_err();
+        assert!(matches!(err, CodegenError::UnsupportedPhase4Syntax { .. }));
+        assert!(err.to_string().contains("Phase 5"));
     }
 }

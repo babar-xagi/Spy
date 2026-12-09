@@ -4,85 +4,85 @@
     "arch": "x86_64",
     "cpu_model": "Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz",
     "cpu_cores": 8,
-    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "python": "Python 3.15.2 (/home/xagi/.local/bin/python3.15)"
   },
   "build_metrics": [
     {
       "step": "spy check (pure Rust)",
-      "wall_ms": 75.3,
-      "peak_rss_kib": 69792,
+      "wall_ms": 73.1,
+      "peak_rss_kib": 70184,
       "binary_bytes": null
     },
     {
       "step": "spy build debug (pure Rust)",
-      "wall_ms": 143.6,
-      "peak_rss_kib": 87264,
-      "binary_bytes": 4493232
+      "wall_ms": 140.2,
+      "peak_rss_kib": 87468,
+      "binary_bytes": 4493208
     },
     {
       "step": "spy build --release (pure Rust)",
-      "wall_ms": 144.6,
-      "peak_rss_kib": 89156,
-      "binary_bytes": 4492400
+      "wall_ms": 147.2,
+      "peak_rss_kib": 88556,
+      "binary_bytes": 4492368
     },
     {
       "step": "spy build --release (Python, cold cache)",
-      "wall_ms": 12394.8,
-      "peak_rss_kib": 415484,
-      "binary_bytes": 613672
+      "wall_ms": 12251.2,
+      "peak_rss_kib": 408084,
+      "binary_bytes": 622072
     },
     {
       "step": "spy check (Python, warm cache)",
-      "wall_ms": 3860.5,
-      "peak_rss_kib": 332528,
+      "wall_ms": 204.9,
+      "peak_rss_kib": 99188,
       "binary_bytes": null
     },
     {
       "step": "spy build debug (Python, warm cache)",
-      "wall_ms": 401.0,
-      "peak_rss_kib": 131668,
-      "binary_bytes": 9927832
+      "wall_ms": 359.7,
+      "peak_rss_kib": 133496,
+      "binary_bytes": 10188560
     },
     {
       "step": "spy build --release (Python, warm cache)",
-      "wall_ms": 394.6,
-      "peak_rss_kib": 122816,
-      "binary_bytes": 613672
+      "wall_ms": 456.3,
+      "peak_rss_kib": 133764,
+      "binary_bytes": 622072
     }
   ],
   "startup": [
     {
       "label": "SPY (pure Rust)",
       "runs": 15,
-      "min_ms": 1.977,
-      "median_ms": 2.193,
-      "mean_ms": 2.274,
-      "max_ms": 2.776,
-      "peak_rss_kib": 11684,
-      "median_rss_kib": 11684,
+      "min_ms": 2.144,
+      "median_ms": 2.287,
+      "mean_ms": 2.354,
+      "max_ms": 2.803,
+      "peak_rss_kib": 13896,
+      "median_rss_kib": 13896,
       "stdout": "ok"
     },
     {
       "label": "SPY (embedded CPython 3.15)",
       "runs": 15,
-      "min_ms": 18.647,
-      "median_ms": 19.329,
-      "mean_ms": 19.45,
-      "max_ms": 20.968,
-      "peak_rss_kib": 16504,
-      "median_rss_kib": 16388,
+      "min_ms": 18.258,
+      "median_ms": 19.623,
+      "mean_ms": 19.911,
+      "max_ms": 23.186,
+      "peak_rss_kib": 16344,
+      "median_rss_kib": 16272,
       "stdout": "1"
     },
     {
       "label": "CPython 3.15",
       "runs": 15,
-      "min_ms": 18.677,
-      "median_ms": 20.319,
-      "mean_ms": 20.479,
-      "max_ms": 22.773,
-      "peak_rss_kib": 12152,
-      "median_rss_kib": 12108,
+      "min_ms": 18.968,
+      "median_ms": 21.17,
+      "mean_ms": 21.081,
+      "max_ms": 23.092,
+      "peak_rss_kib": 13900,
+      "median_rss_kib": 13900,
       "stdout": "1"
     }
   ],
@@ -90,83 +90,142 @@
     {
       "label": "SPY (native Rust loop)",
       "runs": 7,
-      "min_ms": 24.961,
-      "median_ms": 25.472,
-      "mean_ms": 25.869,
-      "max_ms": 27.381,
-      "peak_rss_kib": 16404,
-      "median_rss_kib": 16384,
+      "min_ms": 27.763,
+      "median_ms": 29.498,
+      "mean_ms": 29.994,
+      "max_ms": 32.614,
+      "peak_rss_kib": 16340,
+      "median_rss_kib": 16296,
       "stdout": "primes=13848"
     },
     {
       "label": "CPython 3.15",
       "runs": 5,
-      "min_ms": 146.299,
-      "median_ms": 150.588,
-      "mean_ms": 151.03,
-      "max_ms": 157.309,
-      "peak_rss_kib": 11948,
-      "median_rss_kib": 11932,
+      "min_ms": 147.797,
+      "median_ms": 149.739,
+      "mean_ms": 151.564,
+      "max_ms": 158.91,
+      "peak_rss_kib": 13904,
+      "median_rss_kib": 13904,
       "stdout": "primes=13848"
     }
   ],
   "python_calls_100k_sqrt": [
     {
-      "label": "SPY (LazyPyModule per-call)",
+      "label": "SPY (LazyPyModule PyOnceLock)",
       "runs": 5,
-      "min_ms": 58.138,
-      "median_ms": 60.194,
-      "mean_ms": 60.446,
-      "max_ms": 62.846,
-      "peak_rss_kib": 16436,
+      "min_ms": 44.289,
+      "median_ms": 44.57,
+      "mean_ms": 44.933,
+      "max_ms": 46.865,
+      "peak_rss_kib": 16444,
+      "median_rss_kib": 16336,
+      "stdout": "sum=21082008.9739"
+    },
+    {
+      "label": "SPY (SpyCallable bound)",
+      "runs": 5,
+      "min_ms": 31.222,
+      "median_ms": 31.873,
+      "mean_ms": 32.062,
+      "max_ms": 33.24,
+      "peak_rss_kib": 16404,
       "median_rss_kib": 16404,
       "stdout": "sum=21082008.9739"
     },
     {
       "label": "SPY (SpyRuntime::with_gil batched)",
       "runs": 5,
-      "min_ms": 27.645,
-      "median_ms": 28.557,
-      "mean_ms": 28.805,
-      "max_ms": 30.634,
-      "peak_rss_kib": 16416,
-      "median_rss_kib": 16372,
+      "min_ms": 25.427,
+      "median_ms": 26.239,
+      "mean_ms": 26.236,
+      "max_ms": 26.906,
+      "peak_rss_kib": 16456,
+      "median_rss_kib": 16428,
       "stdout": "sum=21082008.9739"
     },
     {
       "label": "CPython 3.15 (local sqrt)",
       "runs": 5,
-      "min_ms": 27.272,
-      "median_ms": 28.051,
-      "mean_ms": 28.746,
-      "max_ms": 31.45,
-      "peak_rss_kib": 12140,
-      "median_rss_kib": 12040,
+      "min_ms": 26.518,
+      "median_ms": 27.426,
+      "mean_ms": 27.604,
+      "max_ms": 28.793,
+      "peak_rss_kib": 13908,
+      "median_rss_kib": 13908,
       "stdout": "sum=21082008.9739"
+    }
+  ],
+  "object_system_10k_dicts": [
+    {
+      "label": "SPY (SpyObject chained)",
+      "runs": 5,
+      "min_ms": 28.924,
+      "median_ms": 29.233,
+      "mean_ms": 29.495,
+      "max_ms": 30.831,
+      "peak_rss_kib": 19744,
+      "median_rss_kib": 19632,
+      "stdout": "total=149985000"
+    },
+    {
+      "label": "SPY (SpyRuntime::session)",
+      "runs": 5,
+      "min_ms": 26.356,
+      "median_ms": 26.386,
+      "mean_ms": 26.581,
+      "max_ms": 26.948,
+      "peak_rss_kib": 19616,
+      "median_rss_kib": 19524,
+      "stdout": "total=149985000"
+    },
+    {
+      "label": "CPython 3.15",
+      "runs": 5,
+      "min_ms": 30.329,
+      "median_ms": 36.314,
+      "mean_ms": 37.105,
+      "max_ms": 47.86,
+      "peak_rss_kib": 14828,
+      "median_rss_kib": 14812,
+      "stdout": "total=149985000"
     }
   ],
   "mixed_collatz_200k_json": [
     {
       "label": "SPY (Rust compute + Python json)",
       "runs": 7,
-      "min_ms": 50.003,
-      "median_ms": 55.515,
-      "mean_ms": 55.465,
-      "max_ms": 62.209,
-      "peak_rss_kib": 17928,
-      "median_rss_kib": 17820,
+      "min_ms": 62.642,
+      "median_ms": 64.65,
+      "mean_ms": 65.142,
+      "max_ms": 68.671,
+      "peak_rss_kib": 19296,
+      "median_rss_kib": 19272,
       "stdout": "{\"limit\": 200000, \"max_steps\": 382, \"total_steps\": 22938602}"
     },
     {
       "label": "CPython 3.15",
       "runs": 5,
-      "min_ms": 1554.935,
-      "median_ms": 1596.101,
-      "mean_ms": 1604.499,
-      "max_ms": 1670.334,
-      "peak_rss_kib": 13412,
-      "median_rss_kib": 13388,
+      "min_ms": 1586.987,
+      "median_ms": 1645.698,
+      "mean_ms": 1654.181,
+      "max_ms": 1717.672,
+      "peak_rss_kib": 14688,
+      "median_rss_kib": 14684,
       "stdout": "{\"limit\": 200000, \"max_steps\": 382, \"total_steps\": 22938602}"
+    }
+  ],
+  "phase4_parser_ast": [
+    {
+      "label": "SPY Phase 4 Parser (spy ast mixed_syntax.rs)",
+      "runs": 15,
+      "min_ms": 2.536,
+      "median_ms": 2.907,
+      "mean_ms": 3.098,
+      "max_ms": 4.203,
+      "peak_rss_kib": 13912,
+      "median_rss_kib": 13912,
+      "stdout": "ProgramAst (items=5, python_imports=3, python_exprs=8, dicts=2, lists=4, phase4_nodes=8)\n  PythonImport @ 4:1: pandas as pd\n  PythonImport @ 5:1: numpy as np\n  PythonImport @ 6:1: json as json\n  Function @ 9:1: fn calculate\n    Let @ 10:5: mut total [Rust]\n    Block(for) @ 12:5\n      RustStmt @ 13:9: total += i;\n    RustStmt @ 16:5: total\n  Function @ 19:1: fn main\n    Let @ 21:5: df [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 21:14\n        PyIdent(PythonModule) @ 21:14: pd\n        .MethodCall @ 21:16: DataFrame(1 args)\n          PyDict @ 21:27 (2 entries)\n            Entry @ 22:9:\n              PyString @ 22:9: \"A\"\n              PyList @ 22:14 (3 items)\n                PyInt @ 22:15: 1\n                PyInt @ 22:18: 2\n                PyInt @ 22:21: 3\n            Entry @ 23:9:\n              PyString @ 23:9: \"B\"\n              PyList @ 23:14 (3 items)\n                PyInt @ 23:15: 4\n                PyInt @ 23:18: 5\n                PyInt @ 23:21: 6\n    Let @ 27:5: maximum [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 27:19\n        PyIdent(PythonVariable) @ 27:19: df\n        .Index @ 27:21\n          PyString @ 27:22: \"B\"\n        .MethodCall @ 27:26: max(0 args)\n    Let @ 28:5: shape [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 28:17\n        PyIdent(PythonVariable) @ 28:17: df\n        .Attr @ 28:19: shape\n    Let @ 29:5: first_two [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 29:21\n        PyIdent(PythonVariable) @ 29:21: df\n        .Index @ 29:23\n          PyString @ 29:24: \"A\"\n        .Slice @ 29:28\n          start:\n            PyInt @ 29:29: 0\n          stop:\n            PyInt @ 29:31: 2\n    Let @ 32:5: array [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 32:17\n        PyIdent(PythonModule) @ 32:17: np\n        .MethodCall @ 32:19: array(1 args)\n          PyList @ 32:26 (3 items)\n            PyInt @ 32:27: 10\n            PyInt @ 32:31: 20\n            PyInt @ 32:35: 30\n    Let @ 33:5: avg [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 33:15\n        PyIdent(PythonModule) @ 33:15: np\n        .MethodCall @ 33:17: mean(1 args)\n          PyList @ 33:23 (3 items)\n            PyInt @ 33:24: 10\n            PyInt @ 33:28: 20\n            PyInt @ 33:32: 30\n    Let @ 36:5: summary [PythonObject]\n      PyDict @ 36:19 (3 entries)\n        Entry @ 37:9:\n          PyString @ 37:9: \"max\"\n          PyIdent(PythonVariable) @ 37:16: maximum\n        Entry @ 38:9:\n          PyString @ 38:9: \"avg\"\n          PyIdent(PythonVariable) @ 38:16: avg\n        Entry @ 39:9:\n          PyString @ 39:9: \"native_sum\"\n          RustExpr @ 39:23: calculate(100_000_000)\n    Let @ 41:5: encoded [PythonObject]\n      PyObjectExpr(PythonSyntax) @ 41:19\n        PyIdent(PythonModule) @ 41:19: json\n        .MethodCall @ 41:23: dumps(3 args)\n          PyIdent(PythonVariable) @ 41:30: summary\n          KwArg @ 41:39: sort_keys =\n            PyBool @ 41:49: true\n          KwArg @ 41:55: indent =\n            PyInt @ 41:62: 2\n    MacroCall @ 43:5: println!"
     }
   ]
 }

@@ -7,7 +7,7 @@ use spy_codegen::{generate_rust, GeneratedArtifact};
 use spy_parser::{parse_source, ParsedProgram};
 use spy_runtime::CompatibilityStatus;
 
-use crate::env::{detect_rust_toolchain, inspect_environment};
+use crate::env::{detect_rust_toolchain, inspect_python_build_environment};
 use crate::CompilerError;
 
 /// Options controlling `spy build` and `spy run`.
@@ -32,15 +32,20 @@ struct PythonBuildEnv {
     needs_forward_compat: bool,
 }
 
-/// Parses and translates a `.rs` source file without invoking `rustc` or `cargo`.
-pub fn parse_and_translate(
-    input_path: &Path,
-) -> Result<(ParsedProgram, GeneratedArtifact), CompilerError> {
+/// Parses a `.rs` source file into the Phase 4 SPY AST without lowering or invoking `rustc`.
+pub fn parse_file(input_path: &Path) -> Result<ParsedProgram, CompilerError> {
     let source = fs::read_to_string(input_path).map_err(|err| CompilerError::ReadSource {
         path: input_path.to_path_buf(),
         source: err,
     })?;
-    let parsed = parse_source(&source)?;
+    Ok(parse_source(&source)?)
+}
+
+/// Parses and translates a `.rs` source file without invoking `rustc` or `cargo`.
+pub fn parse_and_translate(
+    input_path: &Path,
+) -> Result<(ParsedProgram, GeneratedArtifact), CompilerError> {
+    let parsed = parse_file(input_path)?;
     let generated = generate_rust(&parsed)?;
     Ok((parsed, generated))
 }
@@ -266,13 +271,13 @@ fn prepare_python_cargo_project(
 }
 
 fn resolve_python_env() -> Result<PythonBuildEnv, CompilerError> {
-    let report = inspect_environment();
-    let Some(idx) = report.preferred_python_index else {
+    let (python_reports, preferred_python_index) = inspect_python_build_environment();
+    let Some(idx) = preferred_python_index else {
         return Err(CompilerError::NoCompatiblePython {
             detail: "no Python 3 installation found (run `spy doctor` for details)".to_owned(),
         });
     };
-    let best = &report.python_reports[idx];
+    let best = &python_reports[idx];
     if !matches!(
         best.status,
         CompatibilityStatus::Ready | CompatibilityStatus::ReadyWithForwardCompat

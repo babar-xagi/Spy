@@ -6,7 +6,9 @@ pub mod runtime;
 #[cfg(feature = "embedded")]
 pub use pyo3;
 
-pub use discovery::{discover_python_installations, PythonInstallation, PythonSource};
+pub use discovery::{
+    discover_python_installations, discover_python_priority, PythonInstallation, PythonSource,
+};
 pub use pyo3_compat::{
     probe_cpython_c_embedding, select_best_report, verify_pyo3_compatibility, CEmbedProbeResult,
     CompatibilityStatus, Pyo3CompatibilityReport,
@@ -14,8 +16,9 @@ pub use pyo3_compat::{
 #[cfg(feature = "embedded")]
 pub use runtime::{
     cached_module_names, clear_module_cache, eval_module_code, import_module,
-    import_module_uncached, preload_modules, preload_or_exit, LazyPyModule, RuntimeInfo,
-    SpyModule, SpyObject, SpyResult, SpyRuntime,
+    import_module_uncached, preload_lazy_modules, preload_lazy_or_exit, preload_modules,
+    preload_or_exit, LazyPyModule, RuntimeInfo, SpyCallable, SpyModule, SpyObject, SpyPathStep,
+    SpyResult, SpyResultExt, SpyRuntime, SpySession,
 };
 
 #[cfg(feature = "embedded")]
@@ -77,6 +80,13 @@ fn format_python_exception(exc_type: &str, message: &str, traceback: Option<&str
     match traceback {
         Some(tb) => format!("{exc_type}: {message}\n{tb}"),
         None => format!("{exc_type}: {message}"),
+    }
+}
+
+#[cfg(feature = "embedded")]
+impl From<pyo3::PyErr> for RuntimeError {
+    fn from(err: pyo3::PyErr) -> Self {
+        SpyRuntime::with_gil(|py| RuntimeError::from_py_err(py, err))
     }
 }
 
@@ -218,6 +228,65 @@ class Greeter:
             }
             other => panic!("expected PythonException, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn phase3_object_system_chaining_macros_and_session() {
+        use pyo3::prelude::*;
+
+        static MATH: LazyPyModule = LazyPyModule::new("math");
+        preload_lazy_modules(&[&MATH]).expect("lazy preload should succeed");
+
+        let sqrt_fn = MATH.bind_fn("sqrt").expect("bind_fn should succeed");
+        let r: f64 = sqrt_fn.call((81.0,)).expect("callable should run");
+        assert!((r - 9.0).abs() < 1e-12);
+
+        let scores = py_list![10, 20, 30, 40].expect("py_list! should construct list");
+        assert_eq!(scores.len().unwrap(), 4);
+        assert!(scores.contains(30).unwrap());
+
+        let sliced = scores.slice(Some(1), Some(3), None).unwrap();
+        assert_eq!(sliced.to_vec::<i64>().unwrap(), vec![20, 30]);
+
+        let payload = py_dict! {
+            "engine" => "SPY",
+            "scores" => scores,
+            "nested" => py_dict! { "ok" => true }.unwrap(),
+        }
+        .expect("py_dict! should construct nested dict");
+
+        assert_eq!(payload.at("engine").as_string().unwrap(), "SPY");
+        assert_eq!(
+            payload
+                .navigate(&[SpyPathStep::Key("scores"), SpyPathStep::Index(2)])
+                .as_i64()
+                .unwrap(),
+            30
+        );
+        assert!(payload.at("nested").at("ok").as_bool().unwrap());
+
+        payload.set_item("extra", 99).unwrap();
+        assert_eq!(payload.at_as::<_, i64>("extra").unwrap(), 99);
+        payload.del_item("extra").unwrap();
+        assert!(!payload.contains("extra").unwrap());
+
+        let missing = payload.at("nonexistent").expect_err("missing key should raise KeyError");
+        assert!(matches!(
+            missing,
+            RuntimeError::PythonException { ref exc_type, .. } if exc_type == "KeyError"
+        ));
+
+        let sum = SpyRuntime::session(|s| {
+            let d = s.dict();
+            d.set_item("x", 15)?;
+            d.set_item("y", 27)?;
+            let x: i64 = d.get_item("x")?.unwrap().extract()?;
+            let y: i64 = d.get_item("y")?.unwrap().extract()?;
+            Ok(x + y)
+        })
+        .expect("SpySession should succeed");
+        assert_eq!(sum, 42);
     }
 
     #[cfg(feature = "embedded")]

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use spy_runtime::{
-    discover_python_installations, select_best_report, verify_pyo3_compatibility,
-    Pyo3CompatibilityReport,
+    discover_python_installations, discover_python_priority, select_best_report,
+    verify_pyo3_compatibility, Pyo3CompatibilityReport,
 };
 
 /// Operating system and WSL environment details.
@@ -33,13 +33,11 @@ pub struct RustToolchain {
     pub active_toolchain: Option<String>,
 }
 
-/// Detected C/C++ and Zig native toolchains.
+/// Detected C/C++ native toolchains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeToolchains {
     pub c_compiler: Option<ToolInfo>,
     pub cpp_compiler: Option<ToolInfo>,
-    pub zig: Option<ToolInfo>,
-    pub zig_note: Option<String>,
 }
 
 /// Full environment report surfaced by `spy doctor`.
@@ -52,22 +50,14 @@ pub struct EnvironmentReport {
     pub preferred_python_index: Option<usize>,
 }
 
-/// Collects platform, Rust, C/C++/Zig, Python, and PyO3 compatibility diagnostics.
+/// Collects platform, Rust, C/C++, Python, and PyO3 compatibility diagnostics.
 pub fn inspect_environment() -> EnvironmentReport {
     let platform = detect_platform();
     let rust = detect_rust_toolchain();
     let native = detect_native_toolchains();
     let pythons = discover_python_installations();
     let c_path = native.c_compiler.as_ref().map(|t| t.path.as_path());
-    let python_reports: Vec<Pyo3CompatibilityReport> = pythons
-        .iter()
-        .map(|py| verify_pyo3_compatibility(py, c_path))
-        .collect();
-    let preferred_python_index = select_best_report(&python_reports).and_then(|best| {
-        python_reports
-            .iter()
-            .position(|r| r.python.executable == best.python.executable)
-    });
+    let (python_reports, preferred_python_index) = evaluate_python_reports(&pythons, c_path);
 
     EnvironmentReport {
         platform,
@@ -76,6 +66,38 @@ pub fn inspect_environment() -> EnvironmentReport {
         python_reports,
         preferred_python_index,
     }
+}
+
+/// Fast-path detection of C compiler and compatible Python installations for build commands.
+pub fn inspect_python_build_environment() -> (Vec<Pyo3CompatibilityReport>, Option<usize>) {
+    let extra_dirs = native_extra_dirs();
+    let c_compiler = find_working_tool(&["gcc", "clang", "cc"], &extra_dirs, &["--version"]);
+    let c_path = c_compiler.as_ref().map(|t| t.path.as_path());
+    let pythons = discover_python_priority();
+    evaluate_python_reports(&pythons, c_path)
+}
+
+fn evaluate_python_reports(
+    pythons: &[spy_runtime::PythonInstallation],
+    c_path: Option<&Path>,
+) -> (Vec<Pyo3CompatibilityReport>, Option<usize>) {
+    let reports: Vec<Pyo3CompatibilityReport> = pythons
+        .iter()
+        .map(|py| verify_pyo3_compatibility(py, c_path))
+        .collect();
+    let preferred = select_best_report(&reports)
+        .and_then(|best| reports.iter().position(|r| r.python.executable == best.python.executable));
+    (reports, preferred)
+}
+
+fn native_extra_dirs() -> Vec<PathBuf> {
+    let mut extra_dirs = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        extra_dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    extra_dirs.push(PathBuf::from("/usr/local/bin"));
+    extra_dirs.push(PathBuf::from("/usr/bin"));
+    extra_dirs
 }
 
 pub fn detect_platform() -> PlatformInfo {
@@ -123,27 +145,14 @@ pub fn detect_rust_toolchain() -> RustToolchain {
 }
 
 pub fn detect_native_toolchains() -> NativeToolchains {
-    let mut extra_dirs = Vec::new();
-    if let Some(home) = env::var_os("HOME") {
-        extra_dirs.push(PathBuf::from(home).join(".local/bin"));
-    }
-    extra_dirs.push(PathBuf::from("/usr/local/bin"));
-    extra_dirs.push(PathBuf::from("/usr/bin"));
+    let extra_dirs = native_extra_dirs();
 
     let c_compiler = find_working_tool(&["gcc", "clang", "cc"], &extra_dirs, &["--version"]);
     let cpp_compiler = find_working_tool(&["g++", "clang++", "c++"], &extra_dirs, &["--version"]);
-    let zig = find_working_tool(&["zig"], &extra_dirs, &["version"]);
-    let zig_note = if zig.is_none() {
-        detect_broken_candidate(&["zig"], &extra_dirs)
-    } else {
-        None
-    };
 
     NativeToolchains {
         c_compiler,
         cpp_compiler,
-        zig,
-        zig_note,
     }
 }
 
@@ -173,28 +182,6 @@ fn find_working_tool(names: &[&str], extra_dirs: &[PathBuf], version_args: &[&st
                     path: candidate,
                     version,
                 });
-            }
-        }
-    }
-    None
-}
-
-fn detect_broken_candidate(names: &[&str], extra_dirs: &[PathBuf]) -> Option<String> {
-    let dirs = candidate_dirs(extra_dirs);
-    for name in names {
-        for dir in &dirs {
-            let candidate = dir.join(name);
-            if let Ok(meta) = fs::symlink_metadata(&candidate) {
-                if meta.file_type().is_symlink() && !candidate.exists() {
-                    let target = fs::read_link(&candidate)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| "<unknown>".to_owned());
-                    return Some(format!(
-                        "`{}` is a broken symlink pointing to `{}`",
-                        candidate.display(),
-                        target
-                    ));
-                }
             }
         }
     }
