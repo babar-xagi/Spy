@@ -17,7 +17,20 @@ SPY (**Super Python**) is a Rust-based compiler frontend and runtime toolchain t
 | **Phase 4** | 🔍 Custom SPY Parser (Mixed AST) | ✅ Done | Zero-copy `logos` lexer, recursive-descent mixed Rust/Python AST (`ProgramAst`), lexical scope tracking (`PythonModule` / `PythonObject` / `Rust`), Python dict `{...}` & list `[...]` literals, chained object/slice/kwarg expressions, caret syntax diagnostics, `spy ast` CLI |
 | **Phase 5** | 🧬 SPY Code Generator | 🔜 Next | Lower Phase 4 Python dict/list/object AST expressions directly into `spy_runtime` Rust code & source maps |
 
-See [roadmap.md](roadmap.md) for the complete 13-phase plan and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for compiler internals.
+See [docs/README.md](docs/README.md) for the full user cookbook & learner guide, [roadmap.md](roadmap.md) for the complete 13-phase plan, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for compiler internals.
+
+---
+
+## 📚 User Documentation & Cookbook
+
+New to SPY? Start with the learner cookbook inside [`docs/`](docs/README.md):
+
+- 🚀 [**Getting Started**](docs/GETTING_STARTED.md) — Setup, `spy doctor --probe`, first pure Rust & Python programs, standalone builds
+- 📦 [**Python Imports Guide**](docs/PYTHON_IMPORTS.md) — `use python::...;` forms, `spy emit` lowering, `PyOnceLock` caching, inline `eval_module_code`
+- 🧩 [**Object System Cookbook**](docs/OBJECT_SYSTEM_COOKBOOK.md) — `SpyObject`, `py_dict!`, `py_list!`, slicing, `navigate`, fluent `SpyResultExt` chaining, exceptions
+- ⚡ [**Performance & GIL Cookbook**](docs/PERFORMANCE_COOKBOOK.md) — `LazyPyModule` vs `SpyCallable` vs `SpySession`, `detach`, verified speedups
+- 🔍 [**Mixed Syntax & Parser Guide**](docs/SYNTAX_AND_PARSER.md) — Phase 4 mixed Rust/Python AST, scope tracking, `spy ast`, caret syntax errors
+- 💻 [**CLI & Environment Reference**](docs/CLI_REFERENCE.md) — Every command, flag, env var, and troubleshooting table
 
 ---
 
@@ -54,7 +67,14 @@ Spy/
 │   ├── run_benchmarks.py
 │   └── cases/          # 🧪 Paired CPython & SPY benchmark sources
 ├── docs/
-│   └── ARCHITECTURE.md # 🏛️ Pipeline & crate design
+│   ├── README.md                 # 📚 User documentation & cookbook index
+│   ├── GETTING_STARTED.md        # 🚀 Setup, doctor, & first programs
+│   ├── PYTHON_IMPORTS.md         # 📦 `use python::...` syntax & lowering
+│   ├── OBJECT_SYSTEM_COOKBOOK.md # 🧩 Phase 3 `SpyObject`, macros, & exceptions
+│   ├── PERFORMANCE_COOKBOOK.md   # ⚡ GIL batching, `SpyCallable`, & `SpySession`
+│   ├── SYNTAX_AND_PARSER.md      # 🔍 Phase 4 mixed Rust/Python AST parser
+│   ├── CLI_REFERENCE.md          # 💻 All `spy` CLI commands & env vars
+│   └── ARCHITECTURE.md           # 🏛️ Pipeline & crate design
 ├── examples/
 │   ├── hello.rs          # 👋 Phase 0 pure Rust example
 │   ├── python_imports.rs # 🐍 Phases 1–2 Python imports + native Rust
