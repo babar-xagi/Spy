@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::ast::{
     BindingKind, BlockKind, FunctionAst, LetStmtAst, LineIndex, ParsedProgram, Phase4SyntaxNode,
     ProgramAst, PyAccessOp, PyCallArg, PyDictEntry, PyDictLiteral, PyExpr, PyExprStyle,
-    PyIdentOrigin, PyListLiteral, PyObjectExpr, PythonImport, PythonImportStatement, RustItemKind,
-    Span, StmtAst, TopLevelItem,
+    PyIdentOrigin, PyListLiteral, PyObjectExpr, PySubscriptItem, PythonImport,
+    PythonImportStatement, RustItemKind, Span, StmtAst, TopLevelItem,
 };
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::ParseError;
@@ -667,7 +667,11 @@ impl<'a> SpyParser<'a> {
                 && target.style == PyExprStyle::PythonSyntax
                 && matches!(
                     target.ops.last(),
-                    Some(PyAccessOp::Index { .. } | PyAccessOp::Attr { .. })
+                    Some(
+                        PyAccessOp::Index { .. }
+                            | PyAccessOp::MultiIndex { .. }
+                            | PyAccessOp::Attr { .. }
+                    )
                 )
                 && self.peek().map(|t| t.kind) == Some(TokenKind::Eq)
             {
@@ -1228,14 +1232,29 @@ impl<'a> SpyParser<'a> {
         })
     }
 
-    /// Returns `true` when position `idx` begins a Python dictionary literal or a
-    /// Python module/object expression (`pd.DataFrame(...)`, `df["B"].max()`, `df.shape`).
+    /// Returns `true` when position `idx` begins a Python dictionary literal, a
+    /// Python module/object expression (`pd.DataFrame(...)`, `df["B"].max()`, `df.shape`),
+    /// a Python binary/unary operation (`arr * 2`, `~mask`, `(df["A"] >= 2) & (df["B"] <= 6)`).
     fn starts_python_expr(&self, idx: usize) -> bool {
         let Some(tok) = self.tokens.get(idx) else {
             return false;
         };
         if tok.kind == TokenKind::LBrace {
             return self.looks_like_py_dict_literal(idx);
+        }
+        if matches!(tok.kind, TokenKind::Tilde | TokenKind::Minus) {
+            if let Some(next) = self.tokens.get(idx + 1) {
+                if next.kind == TokenKind::Ident
+                    && self.scopes.lookup(self.lexeme(*next)) == Some(BindingKind::PythonObject)
+                {
+                    return true;
+                }
+                return self.starts_python_expr(idx + 1);
+            }
+            return false;
+        }
+        if tok.kind == TokenKind::LParen {
+            return self.paren_starts_python_expr(idx);
         }
         if tok.kind == TokenKind::Ident {
             let name = self.lexeme(*tok);
@@ -1248,11 +1267,48 @@ impl<'a> SpyParser<'a> {
             let Some(next) = self.tokens.get(idx + 1) else {
                 return false;
             };
-            // Must be followed by `.`, `[`, or `(` (NOT `::` Rust path or macro `!`).
-            return matches!(
+            // Module/object postfix access (`.`, `[`, `(`) OR binary op on a `PythonObject` (`arr * 2`, `arr > 10`)
+            if matches!(
                 next.kind,
                 TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
-            );
+            ) {
+                return true;
+            }
+            if kind == BindingKind::PythonObject && py_binop_precedence(next.kind).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn paren_starts_python_expr(&self, lparen_idx: usize) -> bool {
+        if self.tokens.get(lparen_idx).map(|t| t.kind) != Some(TokenKind::LParen) {
+            return false;
+        }
+        if !self.starts_python_expr(lparen_idx + 1) {
+            return false;
+        }
+        // Walk to matching `)`; reject Rust tuples (containing top-level `,`) and require
+        // a Python binary operator or postfix op (`.`, `[`, `(`) immediately after `)`.
+        let mut depth = 0usize;
+        let mut i = lparen_idx;
+        while let Some(tok) = self.tokens.get(i) {
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let after = self.tokens.get(i + 1).map(|t| t.kind);
+                        return after.is_some_and(|k| {
+                            py_binop_precedence(k).is_some()
+                                || matches!(k, TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen)
+                        });
+                    }
+                }
+                TokenKind::Comma if depth == 1 => return false,
+                _ => {}
+            }
+            i += 1;
         }
         false
     }
@@ -1282,29 +1338,85 @@ impl<'a> SpyParser<'a> {
     }
 
     fn parse_python_root_expr(&mut self) -> Result<PyExpr, ParseError> {
+        let stop = &[
+            TokenKind::Semi,
+            TokenKind::Comma,
+            TokenKind::RParen,
+            TokenKind::RBracket,
+            TokenKind::RBrace,
+            TokenKind::Question,
+            TokenKind::Eq,
+        ];
         let tok = self.peek().unwrap();
-        if tok.kind == TokenKind::LBrace {
-            let dict = self.parse_py_dict()?;
-            let mut expr = PyExpr::Dict(dict);
-            expr = self.parse_postfix_chain(expr, None)?;
-            return Ok(expr);
+        let primary = match tok.kind {
+            TokenKind::LBrace => {
+                let dict = self.parse_py_dict()?;
+                let expr = PyExpr::Dict(dict);
+                self.parse_postfix_chain(expr, None)?
+            }
+            TokenKind::Tilde | TokenKind::Minus => {
+                let op = self.lexeme(tok).to_owned();
+                let start = tok.span.start;
+                self.pos += 1;
+                let operand = self.parse_py_unary_or_primary(stop)?;
+                let span = Span::new(start, operand.span().end);
+                PyExpr::Unary {
+                    op,
+                    operand: Box::new(operand),
+                    span,
+                }
+            }
+            TokenKind::LParen => {
+                let start = tok.span.start;
+                self.pos += 1;
+                let inner = self.parse_py_value_expr(&[TokenKind::RParen])?;
+                let Some(rparen) = self.peek().filter(|t| t.kind == TokenKind::RParen) else {
+                    return Err(self.syntax_err(start, "unclosed `(` in Python expression"));
+                };
+                self.pos += 1;
+                let grouped = expand_expr_span(inner, Span::new(start, rparen.span.end));
+                if matches!(
+                    self.peek().map(|t| t.kind),
+                    Some(TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen)
+                ) {
+                    self.parse_postfix_chain(grouped, Some(BindingKind::PythonObject))?
+                } else {
+                    grouped
+                }
+            }
+            _ => {
+                let name = self.lexeme(tok).to_owned();
+                let binding_kind = self.scopes.lookup(&name);
+                let origin = match binding_kind {
+                    Some(BindingKind::PythonModule) => PyIdentOrigin::PythonModule,
+                    Some(BindingKind::PythonObject) => PyIdentOrigin::PythonVariable,
+                    _ => PyIdentOrigin::RustVariable,
+                };
+                let base = PyExpr::Ident {
+                    name,
+                    origin,
+                    span: tok.span,
+                };
+                self.pos += 1;
+                self.parse_postfix_chain(base, binding_kind)?
+            }
+        };
+
+        // Allow binary operators (`+`, `-`, `*`, `/`, `>`, `<`, `&`, `|`, ...) on Python objects/exprs,
+        // while never swallowing operators after Phase 1–3 `RuntimeBridgeApi` calls.
+        let can_binop = primary.uses_phase4_syntax()
+            || matches!(
+                primary,
+                PyExpr::Ident {
+                    origin: PyIdentOrigin::PythonVariable,
+                    ..
+                }
+            );
+        if can_binop && self.peek().is_some_and(|t| py_binop_precedence(t.kind).is_some()) {
+            return self.parse_py_binary_rhs(primary, 1, stop);
         }
 
-        let name = self.lexeme(tok).to_owned();
-        let binding_kind = self.scopes.lookup(&name);
-        let origin = match binding_kind {
-            Some(BindingKind::PythonModule) => PyIdentOrigin::PythonModule,
-            Some(BindingKind::PythonObject) => PyIdentOrigin::PythonVariable,
-            _ => PyIdentOrigin::RustVariable,
-        };
-        let base = PyExpr::Ident {
-            name,
-            origin,
-            span: tok.span,
-        };
-        self.pos += 1;
-
-        self.parse_postfix_chain(base, binding_kind)
+        Ok(primary)
     }
 
     fn parse_postfix_chain(
@@ -1427,7 +1539,8 @@ impl<'a> SpyParser<'a> {
             | PyAccessOp::Call { span, .. }
             | PyAccessOp::MethodCall { span, .. }
             | PyAccessOp::Index { span, .. }
-            | PyAccessOp::Slice { span, .. } => span.end,
+            | PyAccessOp::Slice { span, .. }
+            | PyAccessOp::MultiIndex { span, .. } => span.end,
         };
 
         let style = if is_runtime_bridge_api {
@@ -1548,33 +1661,88 @@ impl<'a> SpyParser<'a> {
             ));
         }
 
-        // Check whether this subscript contains top-level `:` (slice syntax)
+        let mut axes: Vec<PySubscriptItem> = Vec::new();
+        let end_off = loop {
+            if let Some(tok) = self.peek()
+                && tok.kind == TokenKind::RBracket
+            {
+                let end = tok.span.end;
+                self.pos += 1;
+                break end;
+            }
+
+            let axis = self.parse_py_subscript_axis(open.span.start)?;
+            axes.push(axis);
+
+            match self.peek().map(|t| t.kind) {
+                Some(TokenKind::Comma) => {
+                    self.pos += 1;
+                }
+                Some(TokenKind::RBracket) => {
+                    let end = self.peek().unwrap().span.end;
+                    self.pos += 1;
+                    break end;
+                }
+                Some(_) => {
+                    let bad = self.peek().unwrap();
+                    return Err(self.syntax_err(
+                        bad.span.start,
+                        format!(
+                            "expected `:`, `,`, or `]` in Python subscript, found `{}`",
+                            self.lexeme(bad)
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(self.syntax_err(
+                        open.span.start,
+                        "unclosed `[` in Python subscript expression",
+                    ));
+                }
+            }
+        };
+
+        let span = Span::new(open.span.start, end_off);
+        if axes.len() == 1 {
+            return Ok(match axes.pop().unwrap() {
+                PySubscriptItem::Index(key) => PyAccessOp::Index {
+                    key: Box::new(key),
+                    span,
+                },
+                PySubscriptItem::Slice { start, stop, step } => PyAccessOp::Slice {
+                    start,
+                    stop,
+                    step,
+                    span,
+                },
+            });
+        }
+
+        Ok(PyAccessOp::MultiIndex { items: axes, span })
+    }
+
+    fn parse_py_subscript_axis(&mut self, open_off: usize) -> Result<PySubscriptItem, ParseError> {
         let mut parts: Vec<Option<PyExpr>> = Vec::new();
         let mut is_slice = false;
 
         loop {
             let Some(tok) = self.peek() else {
                 return Err(self.syntax_err(
-                    open.span.start,
+                    open_off,
                     "unclosed `[` in Python subscript expression",
                 ));
             };
-            if tok.kind == TokenKind::RBracket {
-                let end = tok.span.end;
-                self.pos += 1;
+            if matches!(tok.kind, TokenKind::RBracket | TokenKind::Comma) {
                 if is_slice {
                     parts.push(None);
-                    return self.build_slice_op(open.span.start, end, parts);
+                    return self.build_slice_item(open_off, parts);
                 }
                 let key = parts
                     .into_iter()
                     .next()
                     .flatten()
-                    .ok_or_else(|| self.syntax_err(open.span.start, "missing subscript index"))?;
-                return Ok(PyAccessOp::Index {
-                    key: Box::new(key),
-                    span: Span::new(open.span.start, end),
-                });
+                    .ok_or_else(|| self.syntax_err(open_off, "missing subscript index"))?;
+                return Ok(PySubscriptItem::Index(key));
             }
             if tok.kind == TokenKind::Colon {
                 is_slice = true;
@@ -1593,6 +1761,7 @@ impl<'a> SpyParser<'a> {
             let expr = self.parse_py_value_expr(&[
                 TokenKind::Colon,
                 TokenKind::ColonColon,
+                TokenKind::Comma,
                 TokenKind::RBracket,
             ])?;
             match self.peek().map(|t| t.kind) {
@@ -1607,31 +1776,26 @@ impl<'a> SpyParser<'a> {
                     parts.push(None);
                     self.pos += 1;
                 }
-                Some(TokenKind::RBracket) => {
-                    let end = self.peek().unwrap().span.end;
-                    self.pos += 1;
+                Some(TokenKind::RBracket | TokenKind::Comma) => {
                     if is_slice {
                         parts.push(Some(expr));
-                        return self.build_slice_op(open.span.start, end, parts);
+                        return self.build_slice_item(open_off, parts);
                     }
-                    return Ok(PyAccessOp::Index {
-                        key: Box::new(expr),
-                        span: Span::new(open.span.start, end),
-                    });
+                    return Ok(PySubscriptItem::Index(expr));
                 }
                 Some(_) => {
                     let bad = self.peek().unwrap();
                     return Err(self.syntax_err(
                         bad.span.start,
                         format!(
-                            "expected `:` or `]` in Python subscript, found `{}`",
+                            "expected `:`, `,`, or `]` in Python subscript, found `{}`",
                             self.lexeme(bad)
                         ),
                     ));
                 }
                 None => {
                     return Err(self.syntax_err(
-                        open.span.start,
+                        open_off,
                         "unclosed `[` in Python subscript expression",
                     ));
                 }
@@ -1639,12 +1803,11 @@ impl<'a> SpyParser<'a> {
         }
     }
 
-    fn build_slice_op(
+    fn build_slice_item(
         &self,
         start_off: usize,
-        end_off: usize,
         mut parts: Vec<Option<PyExpr>>,
-    ) -> Result<PyAccessOp, ParseError> {
+    ) -> Result<PySubscriptItem, ParseError> {
         if parts.len() > 3 {
             return Err(self.syntax_err(
                 start_off,
@@ -1662,12 +1825,7 @@ impl<'a> SpyParser<'a> {
             None
         };
         let start = parts.pop().flatten().map(Box::new);
-        Ok(PyAccessOp::Slice {
-            start,
-            stop,
-            step,
-            span: Span::new(start_off, end_off),
-        })
+        Ok(PySubscriptItem::Slice { start, stop, step })
     }
 
     fn parse_py_dict(&mut self) -> Result<PyDictLiteral, ParseError> {
@@ -1792,10 +1950,94 @@ impl<'a> SpyParser<'a> {
         Err(self.syntax_err(open.span.start, "unclosed `[` in Python list literal"))
     }
 
-    /// Parses a Python value expression (used in call args, dict keys/values, lists, subscripts).
+    /// Parses a Python value expression (used in call args, dict keys/values, lists, subscripts),
+    /// supporting operator precedence for Python binary expressions (`df["B"] > 4`, `df["A"] + df["B"] * 2`)
+    /// while keeping pure Rust arithmetic (`1 + 2`, `calculate(10) + 1`) as native `PyExpr::RustExpr`.
     fn parse_py_value_expr(&mut self, stop_tokens: &[TokenKind]) -> Result<PyExpr, ParseError> {
         let Some(tok) = self.peek() else {
-            return Err(self.syntax_err(self.eof_offset(), "unexpected end of file in Python expression"));
+            return Err(self.syntax_err(
+                self.eof_offset(),
+                "unexpected end of file in Python expression",
+            ));
+        };
+        let expr_start = tok.span.start;
+        let lhs = self.parse_py_unary_or_primary(stop_tokens)?;
+
+        let Some(next) = self.peek() else {
+            return Ok(lhs);
+        };
+        if stop_tokens.contains(&next.kind) {
+            return Ok(lhs);
+        }
+
+        if py_binop_precedence(next.kind).is_some() {
+            let expr = self.parse_py_binary_rhs(lhs, 1, stop_tokens)?;
+            if !expr_contains_python_value(&expr) {
+                // Pure Rust binary expression inside a Python container/arg (`1 + 2`, `n * 3`)
+                let span = expr.span();
+                return Ok(PyExpr::RustExpr {
+                    source: self.source[span.start..span.end].trim().to_owned(),
+                    span,
+                });
+            }
+            return Ok(expr);
+        }
+
+        self.maybe_absorb_rust_tail(lhs, expr_start, stop_tokens)
+    }
+
+    fn parse_py_binary_rhs(
+        &mut self,
+        mut lhs: PyExpr,
+        min_prec: u8,
+        stop_tokens: &[TokenKind],
+    ) -> Result<PyExpr, ParseError> {
+        while let Some(op_tok) = self.peek() {
+            if stop_tokens.contains(&op_tok.kind) {
+                break;
+            }
+            let Some(prec) = py_binop_precedence(op_tok.kind) else {
+                break;
+            };
+            if prec < min_prec {
+                break;
+            }
+
+            let op_str = self.lexeme(op_tok).to_owned();
+            self.pos += 1;
+            let mut rhs = self.parse_py_unary_or_primary(stop_tokens)?;
+
+            while let Some(next_tok) = self.peek() {
+                if stop_tokens.contains(&next_tok.kind) {
+                    break;
+                }
+                let Some(next_prec) = py_binop_precedence(next_tok.kind) else {
+                    break;
+                };
+                if next_prec > prec {
+                    rhs = self.parse_py_binary_rhs(rhs, next_prec, stop_tokens)?;
+                } else {
+                    break;
+                }
+            }
+
+            let span = Span::new(lhs.span().start, rhs.span().end);
+            lhs = PyExpr::Binary {
+                op: op_str,
+                left: Box::new(lhs),
+                right: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_py_unary_or_primary(&mut self, stop_tokens: &[TokenKind]) -> Result<PyExpr, ParseError> {
+        let Some(tok) = self.peek() else {
+            return Err(self.syntax_err(
+                self.eof_offset(),
+                "unexpected end of file in Python expression",
+            ));
         };
         let expr_start = tok.span.start;
 
@@ -1816,21 +2058,21 @@ impl<'a> SpyParser<'a> {
                     if inner.kind == TokenKind::RParen {
                         let end = inner.span.end;
                         self.pos += 1;
-                        if !is_tuple && elements.len() == 1 {
-                            return self.maybe_absorb_rust_tail(
-                                elements.pop().unwrap(),
-                                expr_start,
-                                stop_tokens,
-                            );
-                        }
-                        return self.maybe_absorb_rust_tail(
+                        let grouped = if !is_tuple && elements.len() == 1 {
+                            expand_expr_span(elements.pop().unwrap(), Span::new(expr_start, end))
+                        } else {
                             PyExpr::Tuple {
                                 elements,
                                 span: Span::new(expr_start, end),
-                            },
-                            expr_start,
-                            stop_tokens,
-                        );
+                            }
+                        };
+                        if matches!(
+                            self.peek().map(|t| t.kind),
+                            Some(TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen)
+                        ) {
+                            return self.parse_postfix_chain(grouped, Some(BindingKind::PythonObject));
+                        }
+                        return Ok(grouped);
                     }
                     let elem = self.parse_py_value_expr(&[TokenKind::Comma, TokenKind::RParen])?;
                     elements.push(elem);
@@ -1854,8 +2096,9 @@ impl<'a> SpyParser<'a> {
             TokenKind::Number => {
                 self.pos += 1;
                 let raw = self.lexeme(tok).to_owned();
-                let is_float =
-                    !raw.starts_with("0x") && !raw.starts_with("0X") && (raw.contains('.') || raw.contains('e') || raw.contains('E'));
+                let is_float = !raw.starts_with("0x")
+                    && !raw.starts_with("0X")
+                    && (raw.contains('.') || raw.contains('e') || raw.contains('E'));
                 if is_float {
                     PyExpr::Float { raw, span: tok.span }
                 } else {
@@ -1876,10 +2119,10 @@ impl<'a> SpyParser<'a> {
                     span: tok.span,
                 }
             }
-            TokenKind::Minus | TokenKind::Bang => {
+            TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
                 let op = self.lexeme(tok).to_owned();
                 self.pos += 1;
-                let operand = self.parse_py_value_expr(stop_tokens)?;
+                let operand = self.parse_py_unary_or_primary(stop_tokens)?;
                 let span = Span::new(expr_start, operand.span().end);
                 PyExpr::Unary {
                     op,
@@ -1900,7 +2143,7 @@ impl<'a> SpyParser<'a> {
                     }
                 } else if word == "not" {
                     self.pos += 1;
-                    let operand = self.parse_py_value_expr(stop_tokens)?;
+                    let operand = self.parse_py_unary_or_primary(stop_tokens)?;
                     let span = Span::new(expr_start, operand.span().end);
                     PyExpr::Unary {
                         op: "not".to_owned(),
@@ -1951,19 +2194,17 @@ impl<'a> SpyParser<'a> {
         };
 
         // Allow postfix chaining on dicts/lists/tuples (e.g. `{"A": 1}["A"]`)
-        let chained = if matches!(
+        if matches!(
             primary,
             PyExpr::Dict(_) | PyExpr::List(_) | PyExpr::Tuple { .. }
         ) && matches!(
             self.peek().map(|t| t.kind),
             Some(TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen)
         ) {
-            self.parse_postfix_chain(primary, Some(BindingKind::PythonObject))?
-        } else {
-            primary
-        };
+            return self.parse_postfix_chain(primary, Some(BindingKind::PythonObject));
+        }
 
-        self.maybe_absorb_rust_tail(chained, expr_start, stop_tokens)
+        Ok(primary)
     }
 
     fn maybe_absorb_rust_tail(
@@ -2297,6 +2538,10 @@ fn collect_dicts_and_lists(
         PyExpr::Unary { operand, .. } => {
             collect_dicts_and_lists(operand, dicts, lists);
         }
+        PyExpr::Binary { left, right, .. } => {
+            collect_dicts_and_lists(left, dicts, lists);
+            collect_dicts_and_lists(right, dicts, lists);
+        }
         PyExpr::ObjectExpr(obj) => {
             collect_dicts_and_lists(&obj.base, dicts, lists);
             for op in &obj.ops {
@@ -2324,6 +2569,24 @@ fn collect_dicts_and_lists(
                             collect_dicts_and_lists(st, dicts, lists);
                         }
                     }
+                    PyAccessOp::MultiIndex { items, .. } => {
+                        for item in items {
+                            match item {
+                                PySubscriptItem::Index(e) => collect_dicts_and_lists(e, dicts, lists),
+                                PySubscriptItem::Slice { start, stop, step } => {
+                                    if let Some(s) = start {
+                                        collect_dicts_and_lists(s, dicts, lists);
+                                    }
+                                    if let Some(e) = stop {
+                                        collect_dicts_and_lists(e, dicts, lists);
+                                    }
+                                    if let Some(st) = step {
+                                        collect_dicts_and_lists(st, dicts, lists);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     PyAccessOp::Attr { .. } => {}
                 }
             }
@@ -2335,6 +2598,67 @@ fn collect_dicts_and_lists(
         | PyExpr::String { .. }
         | PyExpr::NoneLit { .. }
         | PyExpr::RustExpr { .. } => {}
+    }
+}
+
+fn expand_expr_span(mut expr: PyExpr, outer: Span) -> PyExpr {
+    let widen = |s: &mut Span| {
+        s.start = s.start.min(outer.start);
+        s.end = s.end.max(outer.end);
+    };
+    match &mut expr {
+        PyExpr::Ident { span, .. }
+        | PyExpr::Int { span, .. }
+        | PyExpr::Float { span, .. }
+        | PyExpr::Bool { span, .. }
+        | PyExpr::String { span, .. }
+        | PyExpr::NoneLit { span }
+        | PyExpr::RustExpr { span, .. }
+        | PyExpr::Tuple { span, .. }
+        | PyExpr::Unary { span, .. }
+        | PyExpr::Binary { span, .. } => widen(span),
+        PyExpr::Dict(d) => widen(&mut d.span),
+        PyExpr::List(l) => widen(&mut l.span),
+        PyExpr::ObjectExpr(o) => widen(&mut o.span),
+    }
+    expr
+}
+
+fn py_binop_precedence(kind: TokenKind) -> Option<u8> {
+    match kind {
+        TokenKind::Or => Some(1),
+        TokenKind::Caret => Some(2),
+        TokenKind::And => Some(3),
+        TokenKind::EqEq
+        | TokenKind::BangEq
+        | TokenKind::Lt
+        | TokenKind::LtEq
+        | TokenKind::Gt
+        | TokenKind::GtEq => Some(4),
+        TokenKind::Plus | TokenKind::Minus => Some(5),
+        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some(6),
+        _ => None,
+    }
+}
+
+fn expr_contains_python_value(expr: &PyExpr) -> bool {
+    match expr {
+        PyExpr::Ident {
+            origin: PyIdentOrigin::PythonVariable | PyIdentOrigin::PythonModule,
+            ..
+        }
+        | PyExpr::Dict(_)
+        | PyExpr::List(_)
+        | PyExpr::NoneLit { .. } => true,
+        PyExpr::ObjectExpr(o) => o.style == PyExprStyle::PythonSyntax,
+        PyExpr::Unary { op, operand, .. } => {
+            op == "~" || op == "not" || expr_contains_python_value(operand)
+        }
+        PyExpr::Binary { left, right, .. } => {
+            expr_contains_python_value(left) || expr_contains_python_value(right)
+        }
+        PyExpr::Tuple { elements, .. } => elements.iter().any(expr_contains_python_value),
+        _ => false,
     }
 }
 

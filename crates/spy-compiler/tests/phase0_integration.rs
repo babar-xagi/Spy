@@ -45,6 +45,7 @@ fn checks_builds_and_runs_hello_example() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("hello.rs should compile");

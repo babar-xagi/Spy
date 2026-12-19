@@ -10,6 +10,7 @@ pub enum PythonSource {
     Pyo3Env,
     VirtualEnv,
     CondaEnv,
+    ProjectVenv,
     Path,
     UserLocal,
     UvManaged,
@@ -22,6 +23,7 @@ impl PythonSource {
             Self::Pyo3Env => "PYO3_PYTHON",
             Self::VirtualEnv => "VIRTUAL_ENV",
             Self::CondaEnv => "CONDA_PREFIX",
+            Self::ProjectVenv => "local .venv",
             Self::Path => "PATH",
             Self::UserLocal => "~/.local/bin",
             Self::UvManaged => "uv-managed",
@@ -41,6 +43,9 @@ pub struct PythonInstallation {
     pub patch: u32,
     pub is_prerelease: bool,
     pub version_text: String,
+    pub is_venv: bool,
+    pub prefix: Option<PathBuf>,
+    pub site_packages: Vec<PathBuf>,
     pub include_dir: Option<PathBuf>,
     pub lib_dir: Option<PathBuf>,
     pub lib_pl: Option<PathBuf>,
@@ -62,16 +67,23 @@ impl PythonInstallation {
 }
 
 const PROBE_SCRIPT: &str = r#"
-import sys, sysconfig
+import site, sys, sysconfig
 vi = sys.version_info
 print("EXE=" + (sys.executable or ""))
 print(f"VER={vi.major}.{vi.minor}.{vi.micro}")
 print("REL=" + str(vi.releaselevel))
+print("PREFIX=" + (sys.prefix or ""))
+print("BASE_PREFIX=" + (getattr(sys, "base_prefix", sys.prefix) or ""))
 print("INCLUDEPY=" + (sysconfig.get_config_var("INCLUDEPY") or ""))
 print("LIBDIR=" + (sysconfig.get_config_var("LIBDIR") or ""))
 print("LIBPL=" + (sysconfig.get_config_var("LIBPL") or ""))
 print("LDLIBRARY=" + (sysconfig.get_config_var("LDLIBRARY") or ""))
 print("SHARED=" + str(sysconfig.get_config_var("Py_ENABLE_SHARED") or 0))
+seen = []
+for p in [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")] + (site.getsitepackages() if hasattr(site, "getsitepackages") else []):
+    if p and p not in seen:
+        seen.append(p)
+        print("SITE=" + p)
 "#;
 
 /// Discovers Python installations available on the host system.
@@ -87,21 +99,29 @@ pub fn discover_python_priority() -> Vec<PythonInstallation> {
 
 fn discover_internal(stop_on_explicit_env: bool) -> Vec<PythonInstallation> {
     let candidates = collect_python_candidates();
-    let mut seen_canonical = HashSet::new();
+    let mut seen_keys: HashSet<(PathBuf, Option<PathBuf>)> = HashSet::new();
     let mut discovered = Vec::new();
 
     for (source, path) in candidates {
         let Ok(canonical) = fs::canonicalize(&path) else {
             continue;
         };
-        if !canonical.is_file() || !seen_canonical.insert(canonical.clone()) {
+        if !canonical.is_file() {
+            continue;
+        }
+        // Preserve virtualenv symlinks as distinct entries from their base interpreter!
+        let venv_root = detect_venv_root_from_python(&path);
+        if !seen_keys.insert((canonical, venv_root)) {
             continue;
         }
         if let Some(info) = probe_python_executable(source, path) {
             let is_explicit_ready = stop_on_explicit_env
                 && matches!(
                     info.source,
-                    PythonSource::Pyo3Env | PythonSource::VirtualEnv | PythonSource::CondaEnv
+                    PythonSource::Pyo3Env
+                        | PythonSource::VirtualEnv
+                        | PythonSource::CondaEnv
+                        | PythonSource::ProjectVenv
                 )
                 && info.linkable_libpython.is_some();
             discovered.push(info);
@@ -112,6 +132,16 @@ fn discover_internal(stop_on_explicit_env: bool) -> Vec<PythonInstallation> {
     }
 
     discovered
+}
+
+fn detect_venv_root_from_python(python_path: &Path) -> Option<PathBuf> {
+    let parent = python_path.parent()?;
+    let root = parent.parent()?;
+    if root.join("pyvenv.cfg").is_file() {
+        fs::canonicalize(root).ok().or_else(|| Some(root.to_path_buf()))
+    } else {
+        None
+    }
 }
 
 fn collect_python_candidates() -> Vec<(PythonSource, PathBuf)> {
@@ -143,6 +173,18 @@ fn collect_python_candidates() -> Vec<(PythonSource, PathBuf)> {
         let bin = PathBuf::from(conda).join("bin");
         for name in ["python3", "python"] {
             candidates.push((PythonSource::CondaEnv, bin.join(name)));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            let venv = ancestor.join(".venv");
+            if venv.join("pyvenv.cfg").is_file() {
+                let bin = venv.join("bin");
+                for name in ["python3", "python"] {
+                    candidates.push((PythonSource::ProjectVenv, bin.join(name)));
+                }
+                break;
+            }
         }
     }
 
@@ -200,6 +242,9 @@ fn probe_python_executable(source: PythonSource, path: PathBuf) -> Option<Python
     let mut exe: Option<PathBuf> = None;
     let mut ver_str = String::new();
     let mut is_prerelease = false;
+    let mut prefix: Option<PathBuf> = None;
+    let mut base_prefix: Option<PathBuf> = None;
+    let mut site_packages: Vec<PathBuf> = Vec::new();
     let mut include_dir: Option<PathBuf> = None;
     let mut lib_dir: Option<PathBuf> = None;
     let mut lib_pl: Option<PathBuf> = None;
@@ -215,6 +260,14 @@ fn probe_python_executable(source: PythonSource, path: PathBuf) -> Option<Python
             "EXE" if !value.is_empty() => exe = Some(PathBuf::from(value)),
             "VER" => ver_str = value.to_owned(),
             "REL" => is_prerelease = value != "final",
+            "PREFIX" if !value.is_empty() => prefix = Some(PathBuf::from(value)),
+            "BASE_PREFIX" if !value.is_empty() => base_prefix = Some(PathBuf::from(value)),
+            "SITE" if !value.is_empty() => {
+                let p = PathBuf::from(value);
+                if p.is_dir() && !site_packages.contains(&p) {
+                    site_packages.push(p);
+                }
+            }
             "INCLUDEPY" if !value.is_empty() => include_dir = Some(PathBuf::from(value)),
             "LIBDIR" if !value.is_empty() => lib_dir = Some(PathBuf::from(value)),
             "LIBPL" if !value.is_empty() => lib_pl = Some(PathBuf::from(value)),
@@ -226,6 +279,10 @@ fn probe_python_executable(source: PythonSource, path: PathBuf) -> Option<Python
 
     let (major, minor, patch) = parse_version_triple(&ver_str)?;
     let executable = exe.unwrap_or_else(|| path.clone());
+    let is_venv = match (&prefix, &base_prefix) {
+        (Some(p), Some(bp)) => p != bp,
+        _ => detect_venv_root_from_python(&path).is_some(),
+    };
     let has_python_h = include_dir
         .as_ref()
         .is_some_and(|dir| dir.join("Python.h").is_file());
@@ -247,6 +304,9 @@ fn probe_python_executable(source: PythonSource, path: PathBuf) -> Option<Python
         patch,
         is_prerelease,
         version_text: ver_str,
+        is_venv,
+        prefix,
+        site_packages,
         include_dir,
         lib_dir,
         lib_pl,

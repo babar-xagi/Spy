@@ -1,4 +1,8 @@
+#[cfg(feature = "embedded")]
+pub mod buffer;
 pub mod discovery;
+pub mod parallel;
+pub mod prelude;
 pub mod pyo3_compat;
 #[cfg(feature = "embedded")]
 pub mod runtime;
@@ -6,19 +10,24 @@ pub mod runtime;
 #[cfg(feature = "embedded")]
 pub use pyo3;
 
+#[cfg(feature = "embedded")]
+pub use buffer::{buf, buf_slice, SpyArray, SpyBufferElem};
 pub use discovery::{
     discover_python_installations, discover_python_priority, PythonInstallation, PythonSource,
 };
+pub use parallel::{num_threads, par_chunks, par_fill, par_map, par_map3, par_reduce};
 pub use pyo3_compat::{
     probe_cpython_c_embedding, select_best_report, verify_pyo3_compatibility, CEmbedProbeResult,
     CompatibilityStatus, Pyo3CompatibilityReport,
 };
 #[cfg(feature = "embedded")]
 pub use runtime::{
-    cached_module_names, clear_module_cache, eval_module_code, extract_record_field, import_module,
-    import_module_uncached, preload_lazy_modules, preload_lazy_or_exit, preload_modules,
-    preload_or_exit, unwrap_or_exit, LazyPyModule, RuntimeInfo, SpyBytes, SpyCallable, SpyModule,
-    SpyObject, SpyPathStep, SpyResult, SpyResultExt, SpyRuntime, SpySession, SpyToPy,
+    cached_module_names, clear_module_cache, configure_site_packages, eval_module_code,
+    extract_record_field, import_module, import_module_uncached, preload_lazy_modules,
+    preload_lazy_or_exit, preload_modules, preload_or_exit, unwrap_or_exit, CachedPyAttr,
+    CachedPyKwnames, CachedPyStr, GilGuard, LazyPyModule, RuntimeInfo, SpyBinOp, SpyBytes,
+    SpyCallable, SpyModule, SpyObject, SpyPathStep, SpyResult, SpyResultExt, SpyRuntime,
+    SpySession, SpyToPy,
 };
 
 #[cfg(feature = "embedded")]
@@ -142,6 +151,9 @@ mod tests {
             patch: 0,
             is_prerelease,
             version_text: format!("{major}.{minor}.0"),
+            is_venv: false,
+            prefix: Some(PathBuf::from("/usr")),
+            site_packages: Vec::new(),
             include_dir: Some(PathBuf::from("/usr/include/python")),
             lib_dir: Some(PathBuf::from("/usr/lib")),
             lib_pl: None,

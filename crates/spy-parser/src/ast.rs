@@ -291,6 +291,17 @@ pub enum PyCallArg {
     },
 }
 
+/// One axis inside a comma-separated Python subscript (`df.loc[0:2, "A"]`, `arr[:, 1]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PySubscriptItem {
+    Index(PyExpr),
+    Slice {
+        start: Option<Box<PyExpr>>,
+        stop: Option<Box<PyExpr>>,
+        step: Option<Box<PyExpr>>,
+    },
+}
+
 /// Postfix operation chained onto a Python object expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PyAccessOp {
@@ -311,6 +322,11 @@ pub enum PyAccessOp {
         start: Option<Box<PyExpr>>,
         stop: Option<Box<PyExpr>>,
         step: Option<Box<PyExpr>>,
+        span: Span,
+    },
+    /// Multi-axis tuple subscript (`df.loc[0:2, "A"]`, `df.iloc[0, 1]`, `arr[:, 1]`).
+    MultiIndex {
+        items: Vec<PySubscriptItem>,
         span: Span,
     },
 }
@@ -366,6 +382,12 @@ pub enum PyExpr {
         operand: Box<PyExpr>,
         span: Span,
     },
+    Binary {
+        op: String,
+        left: Box<PyExpr>,
+        right: Box<PyExpr>,
+        span: Span,
+    },
     ObjectExpr(PyObjectExpr),
 }
 
@@ -381,21 +403,24 @@ impl PyExpr {
             | Self::NoneLit { span }
             | Self::RustExpr { span, .. }
             | Self::Tuple { span, .. }
-            | Self::Unary { span, .. } => *span,
+            | Self::Unary { span, .. }
+            | Self::Binary { span, .. } => *span,
             Self::Dict(d) => d.span,
             Self::List(l) => l.span,
             Self::ObjectExpr(o) => o.span,
         }
     }
 
-    /// Returns `true` if this expression uses Phase 4 Python-style syntax that requires
-    /// Phase 5 code generation lowering rather than valid Rust `spy_runtime` calls.
+    /// Returns `true` if this expression uses Phase 4–7 Python-style syntax that requires
+    /// SPY code generation lowering rather than valid Rust `spy_runtime` calls.
     pub fn uses_phase4_syntax(&self) -> bool {
         match self {
-            Self::Dict(_) | Self::List(_) | Self::NoneLit { .. } => true,
+            Self::Dict(_) | Self::List(_) | Self::NoneLit { .. } | Self::Binary { .. } => true,
             Self::ObjectExpr(obj) => obj.style == PyExprStyle::PythonSyntax,
             Self::Tuple { elements, .. } => elements.iter().any(Self::uses_phase4_syntax),
-            Self::Unary { operand, .. } => operand.uses_phase4_syntax(),
+            Self::Unary { op, operand, .. } => {
+                op == "~" || op == "not" || operand.uses_phase4_syntax()
+            }
             Self::Ident { .. }
             | Self::Int { .. }
             | Self::Float { .. }
@@ -677,6 +702,13 @@ fn format_py_expr(out: &mut String, prog: &ParsedProgram, expr: &PyExpr, indent:
             out.push_str(&format!("{pad}PyUnary({op}) @ {loc}\n"));
             format_py_expr(out, prog, operand, indent + 2);
         }
+        PyExpr::Binary {
+            op, left, right, ..
+        } => {
+            out.push_str(&format!("{pad}PyBinary({op}) @ {loc}\n"));
+            format_py_expr(out, prog, left, indent + 2);
+            format_py_expr(out, prog, right, indent + 2);
+        }
         PyExpr::ObjectExpr(obj) => {
             out.push_str(&format!(
                 "{pad}PyObjectExpr({:?}) @ {loc}\n",
@@ -735,6 +767,32 @@ fn format_py_expr(out: &mut String, prog: &ParsedProgram, expr: &PyExpr, indent:
                         if let Some(st) = step {
                             out.push_str(&format!("{pad}    step:\n"));
                             format_py_expr(out, prog, st, indent + 6);
+                        }
+                    }
+                    PyAccessOp::MultiIndex { items, span } => {
+                        out.push_str(&format!(
+                            "{pad}  .MultiIndex @ {} ({} axes)\n",
+                            prog.location_of(*span),
+                            items.len()
+                        ));
+                        for axis in items {
+                            match axis {
+                                PySubscriptItem::Index(e) => {
+                                    format_py_expr(out, prog, e, indent + 4);
+                                }
+                                PySubscriptItem::Slice { start, stop, step } => {
+                                    out.push_str(&format!("{pad}    AxisSlice:\n"));
+                                    if let Some(s) = start {
+                                        format_py_expr(out, prog, s, indent + 6);
+                                    }
+                                    if let Some(e) = stop {
+                                        format_py_expr(out, prog, e, indent + 6);
+                                    }
+                                    if let Some(st) = step {
+                                        format_py_expr(out, prog, st, indent + 6);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -28,6 +28,7 @@ fn checks_builds_and_runs_python_imports_example() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("python_imports.rs should build");
@@ -71,6 +72,7 @@ fn main() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("file with valid syntax should compile");

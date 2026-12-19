@@ -17,7 +17,8 @@ SPY (**Super Python**) is a Rust-based compiler frontend and runtime toolchain t
 | **Phase 4** | 🔍 Custom SPY Parser (Mixed AST) | ✅ Done | Zero-copy `logos` lexer, recursive-descent mixed Rust/Python AST (`ProgramAst`), lexical scope tracking (`PythonModule` / `PythonObject` / `Rust`), Python dict `{...}` & list `[...]` literals, chained object/slice/kwarg expressions, item/attr assignment, caret syntax diagnostics, `spy ast` CLI |
 | **Phase 5** | 🧬 SPY Code Generator & Source Maps | ✅ Done | Translates full mixed Rust/Python AST into single-GIL `SpySession` Rust code, borrow-safe `SpyToPy` references, heterogeneous kwargs, `[::-1]` slices, item/attr mutation, typed `let x: T = ...` extraction, `?` / `SpyResult<T>` / source-located `unwrap_or_exit`, 1:1 line alignment, `SourceMap` stderr rewriting, and `spy emit --source-map` |
 | **Phase 6** | 🔁 Rust ↔ Python Interoperability | ✅ Done | Two-way conversions (`i32`/`i64`, `f32`/`f64`, `bool`, `String`, `Vec<T>`, `HashMap`/`BTreeMap`, `HashSet`/`BTreeSet`, `Option<T>`, tuples, `SpyBytes`, `SpyObject`), `impl_spy_record!` custom structs, tuple destructuring, typed Rust function returns, `for ... in <py_iterable>`, `py_tuple!`, `ConversionError` diagnostics, lock-order-safe multi-threaded GIL/cache |
-| **Phase 7** | 🌍 Python Ecosystem Compatibility | 🔜 Next | Third-party native extension compatibility matrix (NumPy, Pandas, Matplotlib, Scikit-learn, PyTorch), venv/version testing |
+| **Phase 7** | 🌍 Python Ecosystem Compatibility | ✅ Done | Live-tested real **Pandas `3.1.2` + NumPy `2.5.5`** + native C-extensions (`sqlite3`, `zlib`, `decimal`), Python binary ops (`+`, `-`, `*`, `/`, `>`, `<`, `>=`, `<=`, `==`, `!=`, `&`, `|`, `~`) via CPython `rich_compare`, multi-axis `.loc[0:2, "name"]` / `.iloc[1, 2]` / `mat[:, 1]` indexing & assignment, generic NumPy `.item()`/`.tolist()` scalar/array extraction, auto local `.venv` detection, and baked venv `site-packages` for standalone binaries |
+| **Phase 8** | 🔀 Two-Way Functions & Callbacks | 🔜 Next | Expose Rust functions & closures to Python (`df.apply(...)` callbacks), `*args`/`**kwargs` forwarding, and bi-directional exception propagation |
 
 See [docs/README.md](docs/README.md) for the full user cookbook & learner guide, [roadmap.md](roadmap.md) for the complete 13-phase plan, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for compiler internals.
 
@@ -33,6 +34,7 @@ New to SPY? Start with the learner cookbook inside [`docs/`](docs/README.md):
 - ⚡ [**Performance & GIL Cookbook**](docs/PERFORMANCE_COOKBOOK.md) — `LazyPyModule` vs `SpyCallable` vs `SpySession`, `detach`, verified speedups
 - 🔍 [**Mixed Syntax, Parser & Codegen Guide**](docs/SYNTAX_AND_PARSER.md) — Phases 4–5 mixed Rust/Python AST, single-GIL codegen, typed extraction, `spy ast`, `spy emit --source-map`
 - 🔁 [**Rust ↔ Python Interop Cookbook**](docs/INTEROP_COOKBOOK.md) — Phase 6 complete type conversion matrix, `SpyBytes`, `impl_spy_record!` structs, tuple unpacking, `for ... in <py_iterable>`, typed fn returns
+- 🌍 [**Python Ecosystem & Virtualenv Guide**](docs/ECOSYSTEM_COMPATIBILITY.md) — Phase 7 live Pandas `3.1.2` + NumPy `2.5.5` guide, boolean masks, `.loc`/`.iloc`, `.venv` auto-activation, and verified compatibility matrix
 - 💻 [**CLI & Environment Reference**](docs/CLI_REFERENCE.md) — Every command, flag, env var, and troubleshooting table
 
 ---
@@ -77,6 +79,7 @@ Spy/
 │   ├── PERFORMANCE_COOKBOOK.md   # ⚡ GIL batching, `SpyCallable`, & `SpySession`
 │   ├── SYNTAX_AND_PARSER.md      # 🔍 Phases 4–5 mixed Rust/Python AST, codegen, & source maps
 │   ├── INTEROP_COOKBOOK.md       # 🔁 Phase 6 two-way Rust <-> Python data interop & structs
+│   ├── ECOSYSTEM_COMPATIBILITY.md # 🌍 Phase 7 Pandas/NumPy live compatibility, venvs, & workarounds
 │   ├── CLI_REFERENCE.md          # 💻 All `spy` CLI commands & env vars
 │   └── ARCHITECTURE.md           # 🏛️ Pipeline & crate design
 ├── examples/
@@ -85,7 +88,8 @@ Spy/
 │   ├── python_objects.rs # 🧩 Phase 3 Python object system (`py_dict!`, chaining, slicing, exceptions)
 │   ├── mixed_syntax.rs        # 🔍 Phases 4–5 Pandas + NumPy + JSON + Rust showcase (`spy ast` / `spy check`)
 │   ├── mixed_app.rs           # 🧬 Phase 5 runnable stdlib mixed Rust + Python-style syntax app (`spy run`)
-│   └── rust_python_interop.rs # 🔁 Phase 6 two-way Rust <-> Python interop, structs, bytes, & loops (`spy run`)
+│   ├── rust_python_interop.rs # 🔁 Phase 6 two-way Rust <-> Python interop, structs, bytes, & loops (`spy run`)
+│   └── pandas_numpy.rs        # 🐼 Phase 7 live Pandas + NumPy boolean masks, .loc/.iloc, groupby, CSV (`spy run`)
 └── roadmap.md            # 🗺️ Full development roadmap
 ```
 
@@ -120,6 +124,10 @@ cargo run --offline -p spy-cli -- run examples/mixed_app.rs
 
 # Phase 6 — Two-way Rust <-> Python interop (Vec, HashMap, Option, tuples, SpyBytes, custom structs, for-in)
 cargo run --offline -p spy-cli -- run examples/rust_python_interop.rs
+
+# Phase 7 — Live Pandas & NumPy (requires `.venv` with `uv pip install numpy pandas`)
+cargo run --offline -p spy-cli -- run examples/mixed_syntax.rs
+cargo run --offline -p spy-cli -- run examples/pandas_numpy.rs
 ```
 
 ### 🔍 Inspect Mixed AST, Generated Rust, & Source Maps (Phases 4–5)

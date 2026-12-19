@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use spy_parser::{
     BlockKind, LetStmtAst, LineIndex, Location, ParsedProgram, PyAccessOp, PyCallArg, PyExpr,
-    PyIdentOrigin, PyObjectExpr, PythonImport, Span, StmtAst, TopLevelItem,
+    PyIdentOrigin, PyObjectExpr, PySubscriptItem, PythonImport, Span, StmtAst, TopLevelItem,
 };
 use thiserror::Error;
 
@@ -15,6 +15,11 @@ use thiserror::Error;
 pub struct CodegenOptions {
     /// Display path or filename recorded in generated source maps and runtime diagnostics.
     pub source_name: Option<String>,
+    /// Virtual environment `site-packages` directories to activate automatically at `main()` startup.
+    pub venv_site_packages: Vec<String>,
+    /// Defer importing top-level `use python::...;` modules (and initializing CPython) until
+    /// each module is first accessed at runtime (`spy run --lazy` / `spy build --lazy`).
+    pub lazy_imports: bool,
 }
 
 /// Generated Rust output from a parsed SPY program.
@@ -41,6 +46,7 @@ pub enum CodegenError {
 enum LowerOutput {
     SpyObject,
     ExtractRust,
+    ExtractFastVec,
     TupleSpyObjects(usize),
 }
 
@@ -118,29 +124,49 @@ pub fn generate_rust_with_options(
         });
     }
 
-    // 2. Eagerly preload top-level `use python::...;` bindings at `fn main()` entry.
+    // 2. Configure build-time virtualenv `site-packages` (if any) and eagerly preload
+    //    top-level `use python::...;` bindings at `fn main()` entry.
     if let Some(brace_end) = program.main_body_open_brace {
-        let top_level_refs: Vec<String> = program
-            .python_imports
-            .iter()
-            .filter(|imp| imp.span.start < brace_end)
-            .map(|imp| format!("&{}", imp.alias))
-            .collect();
-        if !top_level_refs.is_empty() {
-            let preload = format!(
-                " spy_runtime::preload_lazy_or_exit(&[{}]);",
-                top_level_refs.join(", ")
-            );
+        let mut startup_parts: Vec<String> = Vec::new();
+        if !options.venv_site_packages.is_empty() {
+            let dirs = options
+                .venv_site_packages
+                .iter()
+                .map(|d| format!("{d:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            startup_parts.push(format!("spy_runtime::configure_site_packages(&[{dirs}]);"));
+        }
+        if !options.lazy_imports {
+            let top_level_refs: Vec<String> = program
+                .python_imports
+                .iter()
+                .filter(|imp| imp.span.start < brace_end)
+                .map(|imp| format!("&{}", imp.alias))
+                .collect();
+            if !top_level_refs.is_empty() {
+                startup_parts.push(format!(
+                    "spy_runtime::preload_lazy_or_exit(&[{}]);",
+                    top_level_refs.join(", ")
+                ));
+            }
+        }
+        if !startup_parts.is_empty() {
+            let injected = format!(" {}", startup_parts.join(" "));
             edits.push(PendingEdit {
                 kind: "Python preload",
                 span: Span::new(brace_end, brace_end),
-                replacement: preload,
-                snippet: format!("preload({})", top_level_refs.join(", ")),
+                replacement: injected,
+                snippet: if options.lazy_imports {
+                    "configure_site_packages (lazy)".to_owned()
+                } else {
+                    "preload_lazy_or_exit".to_owned()
+                },
             });
         }
     }
 
-    // 3. Lower Phase 5–6 Python-style expressions, assignments, and typed conversions across all functions.
+    // 3. Lower Phase 5–9 Python-style expressions, assignments, and typed conversions across all functions.
     let source_label = options.source_name.as_deref().unwrap_or("<input>");
     for item in &program.ast.items {
         if let TopLevelItem::Function(func) = item {
@@ -149,6 +175,7 @@ pub fn generate_rust_with_options(
                 &func.statements,
                 func.return_type.as_deref(),
                 true,
+                false,
                 source_label,
                 &mut edits,
                 &mut lowered_expr_count,
@@ -168,11 +195,13 @@ pub fn generate_rust_with_options(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_stmt_edits(
     program: &ParsedProgram,
     stmts: &[StmtAst],
     fn_return_type: Option<&str>,
     in_tail_position: bool,
+    inside_gil_loop: bool,
     source_label: &str,
     edits: &mut Vec<PendingEdit>,
     lowered_count: &mut usize,
@@ -243,10 +272,36 @@ fn collect_stmt_edits(
             }
             StmtAst::Block {
                 kind,
+                span,
                 header_python,
                 statements,
-                ..
             } => {
+                // Hoist a single RAII `GilGuard` around loops that invoke Python expressions
+                // (when not already inside a hoisted loop and not spawning threads/detaching),
+                // turning 100k GIL acquire/release pairs into 1 while keeping `break`/`continue`/`return` valid.
+                let is_loop = matches!(kind, BlockKind::For | BlockKind::While | BlockKind::Loop);
+                let hoist_gil = is_loop
+                    && !inside_gil_loop
+                    && header_python.is_empty()
+                    && stmts_contain_lowered_python(statements)
+                    && {
+                        let raw = &program.source[span.start..span.end];
+                        (raw.starts_with("for ")
+                            || raw.starts_with("while ")
+                            || raw.starts_with("loop ")
+                            || raw.starts_with("loop{"))
+                            && !raw.contains("thread")
+                            && !raw.contains("spawn")
+                            && !raw.contains("detach")
+                    };
+                if hoist_gil {
+                    edits.push(PendingEdit {
+                        kind: "GIL loop guard",
+                        span: Span::new(span.start, span.start),
+                        replacement: "{ let __spy_gil = spy_runtime::GilGuard::acquire(); ".to_owned(),
+                        snippet: "GilGuard::acquire (loop)".to_owned(),
+                    });
+                }
                 for expr in header_python {
                     if expr.uses_phase4_syntax() {
                         let has_try = program.has_trailing_try(expr.span());
@@ -277,10 +332,19 @@ fn collect_stmt_edits(
                     statements,
                     fn_return_type,
                     block_tail_propagates,
+                    inside_gil_loop || hoist_gil,
                     source_label,
                     edits,
                     lowered_count,
                 )?;
+                if hoist_gil {
+                    edits.push(PendingEdit {
+                        kind: "GIL loop guard end",
+                        span: Span::new(span.end, span.end),
+                        replacement: " }".to_owned(),
+                        snippet: "drop(GilGuard)".to_owned(),
+                    });
+                }
             }
             StmtAst::Return {
                 python_expr,
@@ -319,6 +383,57 @@ fn collect_stmt_edits(
         }
     }
     Ok(())
+}
+
+fn stmts_contain_lowered_python(stmts: &[StmtAst]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            StmtAst::PythonImport(_) => {}
+            StmtAst::Let(l) => {
+                if l.init_python.as_ref().is_some_and(PyExpr::uses_phase4_syntax)
+                    || l.embedded_python.iter().any(PyExpr::uses_phase4_syntax)
+                {
+                    return true;
+                }
+            }
+            StmtAst::PythonAssign { .. } => return true,
+            StmtAst::PythonExpr { expr, .. } if expr.uses_phase4_syntax() => return true,
+            StmtAst::PythonExpr { .. } => {}
+            StmtAst::MacroCall {
+                embedded_python, ..
+            }
+            | StmtAst::RustStmt {
+                embedded_python, ..
+            } => {
+                if embedded_python.iter().any(PyExpr::uses_phase4_syntax) {
+                    return true;
+                }
+            }
+            StmtAst::Block {
+                header_python,
+                statements,
+                ..
+            } => {
+                if header_python.iter().any(PyExpr::uses_phase4_syntax)
+                    || stmts_contain_lowered_python(statements)
+                {
+                    return true;
+                }
+            }
+            StmtAst::Return {
+                python_expr,
+                embedded_python,
+                ..
+            } => {
+                if python_expr.as_ref().is_some_and(PyExpr::uses_phase4_syntax)
+                    || embedded_python.iter().any(PyExpr::uses_phase4_syntax)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn collect_let_edits(
@@ -412,16 +527,39 @@ fn analyze_type_annotation(
     }
     if let Some(inner_ok) = extract_result_ok_type(trimmed) {
         if has_try {
-            return (LowerOutput::ExtractRust, false);
+            return (extract_mode_for_type(inner_ok), false);
         }
         let output = if is_spy_object_type(inner_ok) {
             LowerOutput::SpyObject
         } else {
-            LowerOutput::ExtractRust
+            extract_mode_for_type(inner_ok)
         };
         return (output, false);
     }
-    (LowerOutput::ExtractRust, !has_try)
+    (extract_mode_for_type(trimmed), !has_try)
+}
+
+fn extract_mode_for_type(ty: &str) -> LowerOutput {
+    let trimmed = ty.trim().replace(' ', "");
+    if matches!(
+        trimmed.as_str(),
+        "Vec<f64>"
+            | "Vec<i64>"
+            | "Vec<f32>"
+            | "Vec<i32>"
+            | "Vec<u64>"
+            | "Vec<u8>"
+            | "std::vec::Vec<f64>"
+            | "std::vec::Vec<i64>"
+            | "std::vec::Vec<f32>"
+            | "std::vec::Vec<i32>"
+            | "std::vec::Vec<u64>"
+            | "std::vec::Vec<u8>"
+    ) {
+        LowerOutput::ExtractFastVec
+    } else {
+        LowerOutput::ExtractRust
+    }
 }
 
 fn is_spy_object_type(ty: &str) -> bool {
@@ -473,6 +611,7 @@ fn lower_root_py_expr(
     let final_expr = match output {
         LowerOutput::SpyObject => format!("Ok(__spy.wrap({val_expr}))"),
         LowerOutput::ExtractRust => format!("__spy.extract({val_expr})"),
+        LowerOutput::ExtractFastVec => format!("__spy.extract_vec({val_expr})"),
         LowerOutput::TupleSpyObjects(arity) => {
             let elems = vec!["spy_runtime::SpyObject"; arity].join(", ");
             format!("__spy.extract::<({elems})>({val_expr})")
@@ -546,6 +685,12 @@ fn lower_python_assign(
         PyAccessOp::Index { key, .. } => {
             let key_expr = emitter.emit_expr(key, &mut stmts)?;
             stmts.push(format!("__spy.set_item(&{receiver}, {key_expr}, {rhs_expr})?;"));
+        }
+        PyAccessOp::MultiIndex { items, .. } => {
+            let key_tuple = emitter.emit_multi_index_tuple(items, &mut stmts)?;
+            stmts.push(format!(
+                "__spy.set_item(&{receiver}, {key_tuple}, {rhs_expr})?;"
+            ));
         }
         PyAccessOp::Attr { name, .. } => {
             stmts.push(format!(
@@ -636,9 +781,30 @@ impl PyEmitter {
                 let inner_var = self.bind_temp(inner, stmts);
                 let var = self.fresh();
                 if op == "-" {
-                    stmts.push(format!("let {var} = __spy.unary_neg(&{inner_var})?;"));
+                    stmts.push(format!("let {var} = __spy.unary_neg_owned({inner_var})?;"));
+                } else if op == "~" {
+                    stmts.push(format!("let {var} = __spy.unary_invert_owned({inner_var})?;"));
                 } else {
-                    stmts.push(format!("let {var} = __spy.unary_not(&{inner_var})?;"));
+                    stmts.push(format!("let {var} = __spy.unary_not_owned({inner_var})?;"));
+                }
+                Ok(var)
+            }
+            PyExpr::Binary {
+                op, left, right, ..
+            } => {
+                let l_expr = self.emit_expr(left, stmts)?;
+                let l_var = self.bind_temp(l_expr, stmts);
+                let r_expr = self.emit_expr(right, stmts)?;
+                let r_var = self.bind_temp(r_expr, stmts);
+                let var = self.fresh();
+                if let Some(tag) = binop_variant(op) {
+                    stmts.push(format!(
+                        "let {var} = __spy.binop_op({l_var}, spy_runtime::SpyBinOp::{tag}, {r_var})?;"
+                    ));
+                } else {
+                    stmts.push(format!(
+                        "let {var} = __spy.binop(&{l_var}, {op:?}, &{r_var})?;"
+                    ));
                 }
                 Ok(var)
             }
@@ -696,6 +862,45 @@ impl PyEmitter {
                 Ok(var)
             }
             PyExpr::ObjectExpr(obj) => {
+                // Fast inline-cached path for `static LazyPyModule` root calls & attributes
+                // (e.g. `math.sqrt(x)`, `np.arange(...)`, `pd.DataFrame(...)`, `pl.col(...)`).
+                if let PyExpr::Ident {
+                    name: mod_name,
+                    origin: PyIdentOrigin::PythonModule,
+                    ..
+                } = obj.base.as_ref()
+                    && let Some((first_op, rest_ops)) = obj.ops.split_first()
+                {
+                    let mut cur = match first_op {
+                        PyAccessOp::MethodCall { name, args, .. } => {
+                            let (all_args, nargs, kw_names) = self.emit_vector_args(args, stmts)?;
+                            let var = self.fresh();
+                            let kw_expr = format_kwnames_expr(&kw_names);
+                            stmts.push(format!(
+                                "let {var} = {{ static __SPY_A: spy_runtime::CachedPyAttr = spy_runtime::CachedPyAttr::new(); __spy.call_mod_cached(&__SPY_A, &{mod_name}, {name:?}, &[{all_args}], {nargs}, {kw_expr})? }};",
+                                all_args = all_args.join(", "),
+                            ));
+                            var
+                        }
+                        PyAccessOp::Attr { name, .. } => {
+                            let var = self.fresh();
+                            stmts.push(format!(
+                                "let {var} = {{ static __SPY_A: spy_runtime::CachedPyAttr = spy_runtime::CachedPyAttr::new(); __spy.mod_attr_cached(&__SPY_A, &{mod_name}, {name:?})? }};",
+                            ));
+                            var
+                        }
+                        _ => {
+                            let base_expr = self.emit_expr(&obj.base, stmts)?;
+                            let base_var = self.bind_temp(base_expr, stmts);
+                            self.emit_access_op(&base_var, first_op, stmts)?
+                        }
+                    };
+                    for op in rest_ops {
+                        cur = self.emit_access_op(&cur, op, stmts)?;
+                    }
+                    return Ok(cur);
+                }
+
                 let mut cur = self.emit_expr(&obj.base, stmts)?;
                 cur = self.bind_temp(cur, stmts);
                 for op in &obj.ops {
@@ -715,12 +920,14 @@ impl PyEmitter {
         let var = self.fresh();
         match op {
             PyAccessOp::Attr { name, .. } => {
-                stmts.push(format!("let {var} = __spy.getattr(&{receiver}, {name:?})?;"));
+                stmts.push(format!(
+                    "let {var} = {{ static __SPY_S: spy_runtime::CachedPyStr = spy_runtime::CachedPyStr::new(); __spy.getattr_cached({receiver}, &__SPY_S, {name:?})? }};"
+                ));
             }
             PyAccessOp::Index { key, .. } => {
                 let key_expr = self.emit_expr(key, stmts)?;
                 stmts.push(format!(
-                    "let {var} = __spy.get_item(&{receiver}, {key_expr})?;"
+                    "let {var} = __spy.get_item_owned({receiver}, {key_expr})?;"
                 ));
             }
             PyAccessOp::Slice {
@@ -739,58 +946,131 @@ impl PyEmitter {
                     None => "None".to_owned(),
                 };
                 stmts.push(format!(
-                    "let {var} = __spy.slice(&{receiver}, {s}, {e}, {st})?;"
+                    "let {var} = __spy.slice_owned({receiver}, {s}, {e}, {st})?;"
+                ));
+            }
+            PyAccessOp::MultiIndex { items, .. } => {
+                let key_tuple = self.emit_multi_index_tuple(items, stmts)?;
+                stmts.push(format!(
+                    "let {var} = __spy.get_item_owned({receiver}, {key_tuple})?;"
                 ));
             }
             PyAccessOp::MethodCall { name, args, .. } => {
-                let (pos, kwargs) = self.emit_call_args(args, stmts)?;
-                if pos.is_empty() && kwargs.is_empty() {
-                    stmts.push(format!(
-                        "let {var} = __spy.call_method0(&{receiver}, {name:?})?;"
-                    ));
-                } else {
-                    stmts.push(format!(
-                        "let {var} = __spy.call_method(&{receiver}, {name:?}, &[{}], &[{}])?;",
-                        pos.join(", "),
-                        kwargs.join(", ")
-                    ));
-                }
+                let (all_args, nargs, kw_names) = self.emit_vector_args(args, stmts)?;
+                let kw_expr = format_kwnames_expr(&kw_names);
+                stmts.push(format!(
+                    "let {var} = {{ static __SPY_S: spy_runtime::CachedPyStr = spy_runtime::CachedPyStr::new(); __spy.call_method_cached({receiver}, &__SPY_S, {name:?}, &[{all_args}], {nargs}, {kw_expr})? }};",
+                    all_args = all_args.join(", "),
+                ));
             }
             PyAccessOp::Call { args, .. } => {
-                let (pos, kwargs) = self.emit_call_args(args, stmts)?;
-                if pos.is_empty() && kwargs.is_empty() {
-                    stmts.push(format!("let {var} = __spy.call0(&{receiver})?;"));
-                } else {
-                    stmts.push(format!(
-                        "let {var} = __spy.call(&{receiver}, &[{}], &[{}])?;",
-                        pos.join(", "),
-                        kwargs.join(", ")
-                    ));
-                }
+                let (all_args, nargs, kw_names) = self.emit_vector_args(args, stmts)?;
+                let kw_expr = format_kwnames_expr(&kw_names);
+                stmts.push(format!(
+                    "let {var} = __spy.call_vec_owned({receiver}, &[{all_args}], {nargs}, {kw_expr})?;",
+                    all_args = all_args.join(", "),
+                ));
             }
         }
         Ok(var)
     }
 
-    fn emit_call_args(
+    fn emit_multi_index_tuple(
+        &mut self,
+        items: &[PySubscriptItem],
+        stmts: &mut Vec<String>,
+    ) -> Result<String, CodegenError> {
+        let mut axes = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                PySubscriptItem::Index(expr) => {
+                    axes.push(self.emit_expr(expr, stmts)?);
+                }
+                PySubscriptItem::Slice { start, stop, step } => {
+                    let s = match start {
+                        Some(e) => format!("Some({})", self.emit_expr(e, stmts)?),
+                        None => "None".to_owned(),
+                    };
+                    let e = match stop {
+                        Some(e) => format!("Some({})", self.emit_expr(e, stmts)?),
+                        None => "None".to_owned(),
+                    };
+                    let st = match step {
+                        Some(e) => format!("Some({})", self.emit_expr(e, stmts)?),
+                        None => "None".to_owned(),
+                    };
+                    let var = self.fresh();
+                    stmts.push(format!("let {var} = __spy.make_slice({s}, {e}, {st})?;"));
+                    axes.push(var);
+                }
+            }
+        }
+        let tuple_var = self.fresh();
+        stmts.push(format!(
+            "let {tuple_var} = __spy.make_tuple(&[{}])?;",
+            axes.join(", ")
+        ));
+        Ok(tuple_var)
+    }
+
+    /// Emits flattened PEP 590 vectorcall arguments: `(positional_then_kw_values, nargs, kw_names)`.
+    fn emit_vector_args(
         &mut self,
         args: &[PyCallArg],
         stmts: &mut Vec<String>,
-    ) -> Result<(Vec<String>, Vec<String>), CodegenError> {
+    ) -> Result<(Vec<String>, usize, Vec<String>), CodegenError> {
         let mut pos = Vec::new();
-        let mut kwargs = Vec::new();
+        let mut kw_vals = Vec::new();
+        let mut kw_names = Vec::new();
         for arg in args {
             match arg {
                 PyCallArg::Positional(expr) => {
                     pos.push(self.emit_expr(expr, stmts)?);
                 }
                 PyCallArg::Keyword { name, value, .. } => {
-                    let v = self.emit_expr(value, stmts)?;
-                    kwargs.push(format!("({name:?}, {v})"));
+                    kw_vals.push(self.emit_expr(value, stmts)?);
+                    kw_names.push(name.clone());
                 }
             }
         }
-        Ok((pos, kwargs))
+        let nargs = pos.len();
+        pos.extend(kw_vals);
+        Ok((pos, nargs, kw_names))
+    }
+}
+
+fn format_kwnames_expr(kw_names: &[String]) -> String {
+    if kw_names.is_empty() {
+        "None".to_owned()
+    } else {
+        let list = kw_names
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{ static __SPY_K: spy_runtime::CachedPyKwnames = spy_runtime::CachedPyKwnames::new(); Some((&__SPY_K, &[{list}][..])) }}"
+        )
+    }
+}
+
+fn binop_variant(op: &str) -> Option<&'static str> {
+    match op {
+        "+" => Some("Add"),
+        "-" => Some("Sub"),
+        "*" => Some("Mul"),
+        "/" => Some("Div"),
+        "%" => Some("Rem"),
+        "&" => Some("BitAnd"),
+        "|" => Some("BitOr"),
+        "^" => Some("BitXor"),
+        "==" => Some("Eq"),
+        "!=" => Some("Ne"),
+        "<" => Some("Lt"),
+        "<=" => Some("Le"),
+        ">" => Some("Gt"),
+        ">=" => Some("Ge"),
+        _ => None,
     }
 }
 
@@ -994,6 +1274,7 @@ fn main() {
             &parsed,
             &CodegenOptions {
                 source_name: Some("examples/mixed_syntax.rs".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1007,12 +1288,13 @@ fn main() {
         );
         assert!(artifact.rust_source.contains("make_dict"));
         assert!(artifact.rust_source.contains("make_list"));
-        assert!(artifact.rust_source.contains("call_method(&__spy_v0, \"DataFrame\""));
-        assert!(artifact.rust_source.contains("call_method0(&__spy_v1, \"max\")"));
-        assert!(artifact.rust_source.contains("getattr(&__spy_v0, \"shape\")"));
-        assert!(artifact.rust_source.contains("__spy.slice(&__spy_v1, Some(__spy.val(&(0_i64))?), Some(__spy.val(&(2_i64))?), None)"));
-        assert!(artifact.rust_source.contains("(\"sort_keys\", __spy.val(&true)?)"));
-        assert!(artifact.rust_source.contains("(\"indent\", __spy.val(&(2_i64))?)"));
+        assert!(artifact.rust_source.contains("call_mod_cached(&__SPY_A, &pd, \"DataFrame\""));
+        assert!(artifact.rust_source.contains("call_method_cached(__spy_v1, &__SPY_S, \"max\""));
+        assert!(artifact.rust_source.contains("getattr_cached(__spy_v0, &__SPY_S, \"shape\")"));
+        assert!(artifact.rust_source.contains("__spy.slice_owned(__spy_v1, Some(__spy.val(&(0_i64))?), Some(__spy.val(&(2_i64))?), None)"));
+        assert!(artifact.rust_source.contains("\"sort_keys\", \"indent\""));
+        assert!(artifact.rust_source.contains("__spy.val(&true)?"));
+        assert!(artifact.rust_source.contains("__spy.val(&(2_i64))?"));
         assert!(artifact.rust_source.contains("examples/mixed_syntax.rs:10:14"));
         assert!(!artifact.source_map.mappings.is_empty());
         assert!(artifact
@@ -1049,9 +1331,9 @@ fn run() -> spy_runtime::SpyResult<()> {
         let line_assign = artifact.rust_source.lines().nth(5).unwrap();
         assert!(line_assign.contains("__spy.set_item("));
 
-        // `let nums: Vec<i64> = d["b"][0:2];` -> extracts with unwrap_or_exit
+        // `let nums: Vec<i64> = d["b"][0:2];` -> uses fast `extract_vec` buffer path with unwrap_or_exit
         let line_nums = artifact.rust_source.lines().nth(6).unwrap();
-        assert!(line_nums.contains("__spy.extract("));
+        assert!(line_nums.contains("__spy.extract_vec("));
         assert!(line_nums.contains("unwrap_or_exit"));
 
         // `let raw: spy_runtime::SpyObject = d["a"];` -> wraps SpyObject
@@ -1072,6 +1354,7 @@ fn run() -> spy_runtime::SpyResult<()> {
             &parsed,
             &CodegenOptions {
                 source_name: Some("demo.rs".to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1123,5 +1406,76 @@ fn main() {
 
         let line_tuple_rust = artifact.rust_source.lines().nth(13).unwrap();
         assert!(line_tuple_rust.contains("__spy.extract(__spy.val(&pair)?)"));
+    }
+
+    #[test]
+    fn lowers_phase7_binary_ops_multi_axis_indexing_and_venv_site_packages() {
+        let src = r#"use python::pandas as pd;
+
+fn main() {
+    let df = pd.DataFrame({"A": [1, 2], "B": [3, 4]});
+    let filtered = df[(df["A"] >= 1) & (df["B"] <= 4)];
+    let col = df.loc[0:1, "A"];
+    df.loc[0, "A"] = 99;
+    let _ = (filtered, col);
+}
+"#;
+        let parsed = parse_source(src).unwrap();
+        let artifact = generate_rust_with_options(
+            &parsed,
+            &CodegenOptions {
+                source_name: Some("pd_demo.rs".to_owned()),
+                venv_site_packages: vec!["/tmp/demo/.venv/lib/python3.15/site-packages".to_owned()],
+                lazy_imports: false,
+            },
+        )
+        .unwrap();
+
+        assert!(artifact
+            .rust_source
+            .contains("spy_runtime::configure_site_packages(&[\"/tmp/demo/.venv/lib/python3.15/site-packages\"]);"));
+        assert!(artifact.rust_source.contains("__spy.binop_op("));
+        assert!(artifact.rust_source.contains("SpyBinOp::Ge"));
+        assert!(artifact.rust_source.contains("SpyBinOp::BitAnd"));
+        assert!(artifact.rust_source.contains("__spy.make_slice("));
+        assert!(artifact.rust_source.contains("__spy.make_tuple("));
+        assert!(artifact.rust_source.contains("__spy.set_item("));
+        assert_eq!(src.lines().count(), artifact.rust_source.lines().count());
+    }
+
+    #[test]
+    fn lowers_phase9_inline_caches_fast_vec_loop_gil_and_lazy_imports() {
+        let src = r#"use python::math;
+use python::numpy as np;
+
+fn main() {
+    let mut total = 0.0f64;
+    for i in 1..=10 {
+        let s: f64 = math.sqrt(i as f64);
+        total += s;
+    }
+    let vals: Vec<f64> = np.arange(4, dtype=np.float64);
+    let _ = (total, vals);
+}
+"#;
+        let parsed = parse_source(src).unwrap();
+        let artifact = generate_rust_with_options(
+            &parsed,
+            &CodegenOptions {
+                source_name: Some("opt.rs".to_owned()),
+                venv_site_packages: Vec::new(),
+                lazy_imports: true,
+            },
+        )
+        .unwrap();
+
+        assert!(!artifact.rust_source.contains("preload_lazy_or_exit"));
+        assert!(artifact.rust_source.contains("GilGuard::acquire()"));
+        assert!(artifact.rust_source.contains("CachedPyAttr"));
+        assert!(artifact.rust_source.contains("CachedPyKwnames"));
+        assert!(artifact.rust_source.contains("call_mod_cached"));
+        assert!(artifact.rust_source.contains("mod_attr_cached"));
+        assert!(artifact.rust_source.contains("__spy.extract_vec("));
+        assert_eq!(src.lines().count(), artifact.rust_source.lines().count());
     }
 }

@@ -7,7 +7,8 @@ pub use env::{
     RustToolchain, ToolInfo,
 };
 pub use pipeline::{
-    build_file, check_file, parse_and_translate, parse_file, run_file, BuildOptions, CompileResult,
+    build_file, check_file, parse_and_translate, parse_and_translate_with_lazy, parse_file,
+    run_file, BuildOptions, CompileResult,
 };
 
 use std::path::PathBuf;

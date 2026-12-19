@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use spy_compiler::{
-    build_file, check_file, inspect_environment, parse_and_translate, run_file, BuildOptions,
-    EnvironmentReport,
+    build_file, check_file, inspect_environment, parse_and_translate_with_lazy, run_file,
+    BuildOptions, EnvironmentReport,
 };
 use spy_runtime::{probe_cpython_c_embedding, CompatibilityStatus};
 
@@ -28,6 +28,12 @@ enum Commands {
         /// Build with optimizations enabled (-C opt-level=3)
         #[arg(long)]
         release: bool,
+        /// Defer Python interpreter initialization and module imports until first use
+        #[arg(long)]
+        lazy: bool,
+        /// Optimize for the host CPU (-C target-cpu=native) on release builds
+        #[arg(long)]
+        native: bool,
         /// Rust edition to compile with
         #[arg(long)]
         edition: Option<String>,
@@ -42,6 +48,12 @@ enum Commands {
         /// Build with optimizations enabled (-C opt-level=3)
         #[arg(long)]
         release: bool,
+        /// Defer Python interpreter initialization and module imports until first use
+        #[arg(long)]
+        lazy: bool,
+        /// Optimize for the host CPU (-C target-cpu=native) on release builds
+        #[arg(long)]
+        native: bool,
         /// Output executable path
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -80,6 +92,9 @@ enum Commands {
     Emit {
         /// Path to the .rs source file
         file: PathBuf,
+        /// Defer Python imports in emitted Rust source
+        #[arg(long)]
+        lazy: bool,
         /// Print the Phase 5 SPY source map table instead of generated Rust source
         #[arg(long)]
         source_map: bool,
@@ -102,6 +117,8 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Run {
             file,
             release,
+            lazy,
+            native,
             edition,
             args,
         } => {
@@ -109,6 +126,8 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 release,
                 output: None,
                 edition,
+                lazy_imports: lazy,
+                native_cpu: native,
             };
             let code = run_file(&file, &options, &args)?;
             Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
@@ -116,6 +135,8 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Build {
             file,
             release,
+            lazy,
+            native,
             output,
             edition,
             emit_rust,
@@ -124,6 +145,8 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 release,
                 output,
                 edition,
+                lazy_imports: lazy,
+                native_cpu: native,
             };
             let res = build_file(&file, &options)?;
             if emit_rust {
@@ -215,8 +238,12 @@ fn execute(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             print!("{}", parsed.format_ast());
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Emit { file, source_map } => {
-            let (_, generated) = parse_and_translate(&file)?;
+        Commands::Emit {
+            file,
+            lazy,
+            source_map,
+        } => {
+            let (_, generated) = parse_and_translate_with_lazy(&file, lazy)?;
             if source_map {
                 print!("{}", generated.source_map.format_table());
             } else {
@@ -281,14 +308,23 @@ fn print_doctor_report(report: &EnvironmentReport) {
             py_report.status.label()
         );
         println!(
-            "      headers: {} | libpython: {} | shared: {}",
+            "      headers: {} | libpython: {} | shared: {} | venv: {}",
             if py.has_python_h { "yes" } else { "no" },
             py.linkable_libpython
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "missing".to_owned()),
-            if py.shared_enabled { "yes" } else { "no" }
+            if py.shared_enabled { "yes" } else { "no" },
+            if py.is_venv { "yes" } else { "no" }
         );
+        if py.is_venv && !py.site_packages.is_empty() {
+            let dirs: Vec<String> = py
+                .site_packages
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            println!("      site-packages: {}", dirs.join(", "));
+        }
         for note in &py_report.notes {
             println!("      note: {note}");
         }

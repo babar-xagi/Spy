@@ -1,4 +1,4 @@
-# 🏛️ SPY Architecture (Phases 0–6)
+# 🏛️ SPY Architecture (Phases 0–7)
 
 SPY (**Super Python**) compiles `.rs` source files that mix native Rust with Python-style imports and expressions into native Rust/PyO3 executables.
 
@@ -72,6 +72,14 @@ SPY (**Super Python**) compiles `.rs` source files that mix native Rust with Pyt
 - **Zero-Box Binary Buffers (`SpyBytes`) & Custom Structs (`impl_spy_record!`)**: `SpyBytes` maps directly to/from CPython `PyBytes`/`bytearray`; `impl_spy_record!` bridges Rust structs to Python `dict`s and object attributes (with per-field type mismatch diagnostics).
 - **Compiler-Assisted Extraction**: Function return types (`FunctionAst::return_type`), `if`/`else` tail expressions, bare `PythonObject` typed re-bindings (`let n: i64 = py_var;`), and unannotated/typed tuple destructuring (`let (a, b) = pair;`) all lower cleanly inside a single GIL session.
 - **Lock-Order-Safe Multi-Threaded Cache**: `import_module`, `LazyPyModule::bind`, and `clear_module_cache` enforce a strict `GIL -> MODULE_CACHE` lock hierarchy to prevent ABBA deadlocks across concurrent threads.
+
+---
+
+## 🌍 Phase 7 Python Ecosystem & Virtualenv Support
+
+- **Rich Binary Operators & Multi-Axis Indexing**: `spy-parser` and `spy-codegen` lower Python binary operators (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=`), unary `~`, and comma-separated multi-axis subscripts (`df.loc[0:2, "name"]`, `df.iloc[1, 2]`, `mat[:, 1]`, `df.loc[1, "score"] = 70`) using CPython `rich_compare` and `PyNumber_*` APIs so Pandas Series and NumPy arrays return live boolean masks and vectorized results.
+- **Generic Scalar/Array Duck-Typing**: `extract_bound_with_context` automatically falls back to `.item()` (for NumPy/Pandas/PyTorch 0-d scalars like `numpy.int64` / `numpy.bool_`) and `.tolist()` (for 1D/2D `ndarray` and `pandas.Series`) without hardcoding library-specific wrappers.
+- **Automatic Virtualenv Discovery & Baked `site-packages`**: `spy-runtime` discovers local `./.venv/pyvenv.cfg` (alongside `PYO3_PYTHON`, `VIRTUAL_ENV`, and `CONDA_PREFIX`), and `spy-compiler` bakes build-time venv `site-packages` into `configure_site_packages(&[...])` so standalone `spy build` binaries load third-party native extensions cleanly even without an activated shell.
 
 ---
 

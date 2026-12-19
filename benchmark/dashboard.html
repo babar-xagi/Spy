@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPY Phase 9 — Deep-Optimized Multi-Stack Benchmark Dashboard</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --background: #0b1020; --content: #11182c; --card: #151e34;
+      --border: #263455; --card-border: #1f2b47;
+      --foreground: #f1f5f9; --muted-foreground: #94a3b8; --code-foreground: #7dd3fc;
+      --primary: #38bdf8; --primary-foreground: #082f49;
+      --success: #34d399; --warning: #fbbf24; --error: #f87171;
+      --chart-1: #38bdf8; --chart-2: #818cf8; --chart-3: #f97316;
+      --chart-4: #a855f7; --chart-5: #ec4899; --chart-6: #eab308;
+    }
+    [data-theme="light"] {
+      --background: #f8fafc; --content: #f1f5f9; --card: #ffffff;
+      --border: #cbd5e1; --card-border: #e2e8f0;
+      --foreground: #0f172a; --muted-foreground: #475569; --code-foreground: #0369a1;
+      --primary: #0284c7; --primary-foreground: #ffffff;
+      --success: #059669; --warning: #d97706; --error: #dc2626;
+      --chart-1: #0284c7; --chart-2: #4f46e5; --chart-3: #ea580c;
+      --chart-4: #9333ea; --chart-5: #db2777; --chart-6: #ca8a04;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--background); color: var(--foreground); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; font-size: 14px; line-height: 1.45; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--code-foreground); font-size: 12px; }
+    pre { margin: 8px 0 0; padding: 12px; background: var(--content); border: 1px solid var(--card-border); border-radius: 10px; overflow-x: auto; }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 18px 14px 40px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .flex { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .g5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 10px; }
+    .g3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .g2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+    .g12 { display: grid; grid-template-columns: 7fr 5fr; gap: 14px; }
+    @media (max-width: 900px) { .g12 { grid-template-columns: 1fr; } }
+    h1 { margin: 6px 0 4px; font-size: 21px; font-weight: 800; }
+    h2 { margin: 0 0 2px; font-size: 15px; font-weight: 700; }
+    h3 { margin: 0 0 2px; font-size: 14px; font-weight: 700; }
+    .muted { color: var(--muted-foreground); font-size: 12px; }
+    .kpi { font-size: 22px; font-weight: 800; margin: 3px 0; font-variant-numeric: tabular-nums; }
+    .badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--content); border: 1px solid var(--border); }
+    .tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 12px; font-weight: 600; background: var(--content); }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; white-space: nowrap; padding-bottom: 4px; }
+    .btn { padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--card); color: var(--foreground); cursor: pointer; }
+    .btn-sm { padding: 5px 9px; background: var(--content); }
+    .btn[data-active="true"] { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    select { padding: 5px 8px; border-radius: 8px; font-size: 12px; background: var(--content); border: 1px solid var(--border); color: var(--foreground); }
+    .bars { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+    .bhead { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 3px; }
+    .track { height: 14px; border-radius: 6px; background: var(--content); border: 1px solid var(--card-border); overflow: hidden; position: relative; display: flex; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .twrap { overflow-x: auto; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+    th, td { padding: 7px 9px; border-bottom: 1px solid var(--card-border); text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted-foreground); font-weight: 700; border-bottom-color: var(--border); }
+    th[data-sort] { cursor: pointer; }
+    tbody tr:hover { background: var(--content); }
+    .hidden { display: none !important; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+    .good { color: var(--success); font-weight: 700; }
+    .bad { color: var(--error); font-weight: 700; }
+    .warn { color: var(--warning); font-weight: 700; }
+    .tip { pointer-events: none; position: fixed; z-index: 99; opacity: 0; transition: opacity 0.1s; background: var(--card); color: var(--foreground); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 12px 28px rgba(0,0,0,0.35); }
+    .tip.visible { opacity: 1; }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--card-border); font-size: 12px; color: var(--muted-foreground); }
+    .box { margin-top: 10px; padding: 10px 12px; border-radius: 9px; background: var(--content); border: 1px solid var(--card-border); font-size: 12px; color: var(--muted-foreground); }
+    .panel { display: flex; flex-direction: column; gap: 14px; }
+  </style>
+</head>
+<body>
+  <div id="tooltip" class="tip"></div>
+  <div class="wrap">
+    <header class="card">
+      <div class="row">
+        <div>
+          <div class="flex">
+            <span class="badge" style="color:var(--primary)">Phase 9 Deep-Optimized</span>
+            <span class="badge" style="color:var(--success)">&#10003; 7/7 Workloads &middot; 100% Checksum Verified</span>
+          </div>
+          <h1>Core Rust vs Core Python vs SPY vs Pandas/NumPy vs Polars</h1>
+          <div class="muted">i5-10210U (8 cores) &middot; rustc 1.100.1 &middot; Python 3.15.2 &middot; pandas 3.1.2 &middot; numpy 2.5.5 &middot; polars 2.2.0 (Py) / 0.46.0 (Rust) &middot; offline self-contained dashboard</div>
+        </div>
+        <button id="theme-toggle" class="btn">Toggle Light / Dark</button>
+      </div>
+      <div id="stack-legend" class="legend"></div>
+    </header>
+
+    <section class="g5">
+      <div class="card"><div class="muted">100k Python math.sqrt</div><div class="kpi good">1.45&times; faster</div><div class="muted">SPY <strong>4.81 ms</strong> vs CPython <strong>6.99 ms</strong></div></div>
+      <div class="card"><div class="muted">250k Hybrid (1-Core)</div><div class="kpi good">54.0&times; faster</div><div class="muted">SPY+Pl <strong>33.5 ms</strong> vs Rust+Pl <strong>34.6 ms</strong></div></div>
+      <div class="card"><div class="muted">250k Hybrid (8-Core)</div><div class="kpi good">121.7&times; faster</div><div class="muted">SPY+Pd <strong>15.6 ms</strong> vs Py+Pd <strong>1,898 ms</strong></div></div>
+      <div class="card"><div class="muted">Lazy Launch (No-Py)</div><div class="kpi" style="color:var(--primary)">130.2&times; faster</div><div class="muted"><strong>3.95 ms / 7.4 MiB</strong> vs <strong>514 ms / 73.7 MiB</strong></div></div>
+      <div class="card"><div class="muted">Binary &amp; NumPy RAM</div><div class="kpi warn">10.5&times; smaller</div><div class="muted">Pure <strong>421 KiB</strong> &middot; RAM gap <strong>+1.4 MiB</strong></div></div>
+    </section>
+
+    <nav class="tabs">
+      <button class="btn tab-btn" data-tab="overview" data-active="true">Overview &amp; Pareto</button>
+      <button class="btn tab-btn" data-tab="delta">Before vs After (P7 &rarr; P9)</button>
+      <button class="btn tab-btn" data-tab="startup">Startup &amp; Lazy</button>
+      <button class="btn tab-btn" data-tab="etl">500k ETL</button>
+      <button class="btn tab-btn" data-tab="numeric">2M Numeric</button>
+      <button class="btn tab-btn" data-tab="hybrid">250k Hybrid (1c &amp; 8c)</button>
+      <button class="btn tab-btn" data-tab="ffi">FFI &amp; Bulk Transfer</button>
+      <button class="btn tab-btn" data-tab="space">Space, Build &amp; Matrix</button>
+    </nav>
+
+    <section id="panel-overview" class="panel">
+      <div class="g12">
+        <div class="card">
+          <div class="row">
+            <div><h2>Speed vs Peak Memory (Pareto Frontier)</h2><div class="muted">Bottom-left = faster &amp; lower RAM. Top-right = slower &amp; high RAM.</div></div>
+            <div class="flex">
+              <select id="pareto-workload">
+                <option value="hybrid">250k Hybrid UDF+DF</option>
+                <option value="etl">500k DataFrame ETL</option>
+                <option value="numeric">2M Numeric Math</option>
+                <option value="bulk_xfer">1M Bulk Transfer</option>
+                <option value="startup">Cold Startup &amp; Import</option>
+              </select>
+              <select id="pareto-axis">
+                <option value="compute">Compute Time (ms)</option>
+                <option value="wall">Total Wall Time (ms)</option>
+              </select>
+            </div>
+          </div>
+          <div style="overflow-x:auto;margin-top:8px;"><canvas id="pareto-canvas" style="width:100%;height:340px;display:block;min-width:320px;"></canvas></div>
+        </div>
+        <div class="card">
+          <div class="row">
+            <div><h2>Who Uses the Most Memory?</h2><div class="muted">Peak RSS (MiB) ranking.</div></div>
+            <select id="ram-workload">
+              <option value="etl">500k ETL</option>
+              <option value="numeric">2M Numeric</option>
+              <option value="hybrid">250k Hybrid</option>
+              <option value="bulk_xfer">1M Bulk Xfer</option>
+            </select>
+          </div>
+          <div id="overview-ram-bars" class="bars"></div>
+        </div>
+      </div>
+      <div class="g3">
+        <div class="card"><h3 class="good">Core Rust &amp; SPY (Pure Rust)</h3><p class="muted">Identical 421 KiB binary, 1.15–1.20 ms startup, 1.83 ms ETL (74&times; faster than Core Python), 6.30 ms 2M math, and 2.3 MiB RAM.</p></div>
+        <div class="card"><h3 style="color:var(--primary)">SPY Hybrid + FFI (Faster)</h3><p class="muted">100k <code>math.sqrt</code> in 4.81 ms (1.45&times; faster than CPython 6.99 ms). 250k hybrid: SPY+Polars 1c = 33.5 ms (edges Rust+Polars 34.6 ms); SPY+Pandas 8c = 15.6 ms (121.7&times; faster than Py+Pandas, 16.9 MiB less RAM).</p></div>
+        <div class="card"><h3 class="warn">Honest Trade-Offs (Slower / Heavy)</h3><p class="muted">Pure DataFrame ops stay ~1.0&times; vs Python (141–167 MiB RAM for Pandas/NumPy). Eager import still costs 231–450 ms (use <code>--lazy</code> for 4 ms). Warm rebuild is 3.0–4.3 s due to thin LTO.</p></div>
+      </div>
+    </section>
+
+    <section id="panel-delta" class="panel hidden">
+      <div class="card"><h2>Phase 7 (Before) &rarr; Phase 9 (After Deep Optimizations)</h2><div class="muted">Uses same-run ratio vs Python baseline plus clock-independent RAM and binary-size deltas for fair cross-session comparison.</div></div>
+      <div id="delta-grid" class="g2"></div>
+    </section>
+
+    <section id="panel-workload" class="panel hidden">
+      <div class="card">
+        <div class="row">
+          <div><h2 id="wl-title"></h2><div id="wl-desc" class="muted"></div></div>
+          <div id="wl-checksum" class="badge mono" style="color:var(--success)"></div>
+        </div>
+        <div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--card-border);">
+          <div id="wl-submode" class="flex"></div>
+          <div id="metric-pills" class="flex">
+            <button class="btn btn-sm pill-btn" data-metric="compute_median_ms" data-active="true">Compute Only (ms)</button>
+            <button class="btn btn-sm pill-btn" data-metric="wall_median_ms">Total Wall (ms)</button>
+            <button class="btn btn-sm pill-btn" data-metric="median_rss_mib">Peak RSS (MiB)</button>
+            <button class="btn btn-sm pill-btn" data-metric="speedup">vs Core Py (&times;)</button>
+          </div>
+          <div class="flex">
+            <label id="thread-filter-wrap" class="muted hidden" style="cursor:pointer;"><input id="only-1c-toggle" type="checkbox" /> 1-core only</label>
+            <label class="muted" style="cursor:pointer;"><input id="log-scale-toggle" type="checkbox" checked /> Log scale</label>
+          </div>
+        </div>
+      </div>
+      <div class="g12">
+        <div class="card"><div class="row"><h3 id="wl-chart-title"></h3><span id="wl-chart-hint" class="muted"></span></div><div id="wl-bars" class="bars"></div></div>
+        <div class="card"><h3 id="wl-split-title"></h3><div id="wl-split-subtitle" class="muted"></div><div id="wl-split-bars" class="bars"></div><div id="wl-insight" class="box"></div></div>
+      </div>
+      <div class="card">
+        <h3>Measured Run Statistics</h3>
+        <div class="twrap"><table><thead><tr><th>Stack</th><th>Wall Med</th><th>Compute Med</th><th>vs Core Py</th><th>Init / Import</th><th>Peak RSS</th><th>Status</th></tr></thead><tbody id="wl-table-body"></tbody></table></div>
+      </div>
+    </section>
+
+    <section id="panel-ffi" class="panel hidden">
+      <div class="g2">
+        <div class="card"><h2>100,000&times; Python FFI Loop (<code>math.sqrt</code>)</h2><div class="muted">Plain Python syntax: <code>let r: f64 = math.sqrt(i as f64);</code></div><div id="ffi-bars" class="bars"></div><div class="box">Verified <code>SUM=21082008.9739</code>. SPY (4.81 ms compute, ~48 ns/call) is <strong>1.45&times; faster than CPython (6.99 ms)</strong> and <strong>1.43&times; faster wall</strong> (18.91 vs 26.97 ms). Native Rust: 0.154 ms.</div></div>
+        <div class="card"><h2>1,000,000-Element Bulk Rust &harr; Python Transfer</h2><div class="muted">Zero-copy <code>buf()</code> &rarr; <code>x * 2 + 1</code> &rarr; <code>PyBuffer</code> memcpy &rarr; sum.</div><div id="bulk-bars" class="bars"></div><div class="box">Verified <code>LEN=1000000 SUM=250750000.00</code>. SPY+NumPy: 15.89 ms / 47.4 MiB (1.33&times; faster &amp; 2.05&times; less RAM than Py+NumPy). SPY+Polars took 87.1 ms because <code>Series.to_numpy()</code> dynamically imports NumPy (~75 ms) when NumPy wasn&rsquo;t pre-imported.</div></div>
+      </div>
+    </section>
+
+    <section id="panel-space" class="panel hidden">
+      <div class="g2">
+        <div class="card"><h2>Compile Time: Cold vs Warm vs Cached <code>spy run</code></h2><div class="muted">Log scale (ms).</div><div id="space-build-bars" class="bars"></div></div>
+        <div class="card"><h2>Disk Space: Binary vs Runtime Dependencies (MiB)</h2><div class="muted">Stripped binary + shared libpython / site-packages.</div><div id="space-disk-bars" class="bars"></div></div>
+      </div>
+      <div class="card">
+        <div class="row"><div><h2>Master Comparison Matrix (Click Headers to Sort)</h2><div class="muted">Green = fastest / lowest RAM. Red = high memory (&ge; 100 MiB).</div></div><span id="sort-indicator" class="muted">Sorted by: Hybrid Comp (asc)</span></div>
+        <div class="twrap"><table><thead><tr><th data-sort="label">Stack</th><th data-sort="startup">Startup</th><th data-sort="etl_c">ETL Comp</th><th data-sort="etl_r">ETL RAM</th><th data-sort="num_c">2M Math</th><th data-sort="hyb_c">Hybrid Comp</th><th data-sort="hyb_r">Hybrid RAM</th><th data-sort="bin_kib">Binary</th><th data-sort="deploy">Total Disk</th></tr></thead><tbody id="matrix-table-body"></tbody></table></div>
+      </div>
+      <div class="g2">
+        <div class="card"><h3 class="warn">Before (Phase 7 &mdash; Manual Byte Copies)</h3><pre>use spy_runtime::SpyBytes;
+fn i64s_to_bytes(v: &amp;[i64]) -&gt; SpyBytes { /* copy loop */ }
+let b = np.frombuffer(i64s_to_bytes(&amp;buckets), dtype=np.int64);
+let df = pd.DataFrame({ "bucket": b, ... });</pre></div>
+        <div class="card"><h3 class="good">After (Phase 9 &mdash; Python-Simple, Zero-Copy, 8-Core)</h3><pre>use python::pandas as pd; // or python::polars as pl
+use spy_runtime::prelude::*;
+let (buckets, steps, scores) = par_map3(250_000, score_row);
+let df = pd.DataFrame({ "bucket": buf(buckets), "steps": buf(steps), "score": buf(scores) }, copy=False);</pre></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const DATA = {
+      stacks: {
+        core_rust: { label: "Core Rust", short: "Core Rust", color: "--chart-1" },
+        core_rust_par: { label: "Core Rust (8c par)", short: "Rust 8c", color: "--chart-1" },
+        spy_pure: { label: "SPY (Pure Rust)", short: "SPY Pure", color: "--chart-2" },
+        spy_ffi: { label: "SPY (Embedded CPython)", short: "SPY FFI", color: "--chart-2" },
+        rust_polars: { label: "Rust + Polars 0.46", short: "Rust+Polars", color: "--chart-3" },
+        spy_polars: { label: "SPY + Polars 2.2", short: "SPY+Polars", color: "--chart-4" },
+        spy_pl_par: { label: "SPY + Polars (8c par)", short: "SPY+Pl 8c", color: "--chart-4" },
+        spy_pl_lazy: { label: "SPY + Polars (--lazy)", short: "SPY+Pl lazy", color: "--chart-4" },
+        spy_pandas_numpy: { label: "SPY + Pandas/NumPy", short: "SPY+Pandas", color: "--success" },
+        spy_pd_par: { label: "SPY + Pandas (8c par)", short: "SPY+Pd 8c", color: "--success" },
+        spy_pd_lazy: { label: "SPY + Pandas (--lazy)", short: "SPY+Pd lazy", color: "--success" },
+        py_polars: { label: "Python + Polars 2.2", short: "Py+Polars", color: "--chart-5" },
+        py_pandas_numpy: { label: "Python + Pandas/NumPy", short: "Py+Pandas", color: "--chart-6" },
+        core_python: { label: "Core Python 3.15", short: "Core Python", color: "--warning" }
+      },
+      legendIds: ["core_rust","spy_pure","rust_polars","spy_polars","spy_pandas_numpy","py_polars","py_pandas_numpy","core_python"],
+      deltas: [
+        { title: "100k Python math.sqrt (Plain Syntax)", tag: "2.36x faster wall", good: true, before: "Phase 4: 44.57 ms wall (0.62x vs CPython)", after: "Phase 9: 4.81 ms compute / 18.91 ms wall (1.45x FASTER than CPython!)", detail: "Inline CachedPyAttr + PEP 590 PyObject_Vectorcall + hoisted loop GilGuard (~48 ns/call)." },
+        { title: "250k Hybrid + Polars (1-Core)", tag: "36.2x -> 54.0x vs Py+Pl", good: true, before: "Phase 7: 36.2x faster than Py+Polars, +0.9 MiB RAM", after: "Phase 9: 54.0x faster (33.5 vs 1,808 ms), -10.2 MiB LESS RAM!", detail: "Zero-copy Arrow C Data Interface (__arrow_c_array__) — edges Rust+Polars 0.46 (34.6 ms) on 1c compute." },
+        { title: "250k Hybrid + Pandas (1c & 8c)", tag: "Up to 121.7x vs Py+Pd", good: true, before: "Phase 7: 39.3x faster (1c), -4.1 MiB RAM", after: "Phase 9: 51.1x (1c, 37.1 ms) & 121.7x (8c, 15.6 ms), -16.9 MiB LESS RAM!", detail: "Zero-copy buf() + zero-dep par_map3() with spare_capacity_mut." },
+        { title: "2M Numeric Peak RAM Overhead", tag: "-17.1 MiB saved", good: true, before: "Phase 7: 186.5 vs Py 168.0 MiB (+18.48 MiB bloat)", after: "Phase 9: 167.3 vs Py 166.0 MiB (+1.37 MiB) & 123.7 MiB (--lazy)", detail: "Consuming SSA codegen frees dead 16 MiB intermediate NumPy arrays immediately." },
+        { title: "Lazy Launch (No-Python Subcommand)", tag: "130.2x faster / 9.9x less RAM", good: true, before: "Phase 7: Always eager (~832 ms / 80 MiB)", after: "Phase 9 (--lazy): 3.95 ms / 7.43 MiB vs Py+Pd 514 ms / 73.7 MiB", detail: "Deferred configure_site_packages + skipped preload never initializes CPython on pure-Rust paths." },
+        { title: "Embedded CPython Startup (No site.py)", tag: "1.53x faster than python3", good: true, before: "Phase 4: 19.62 vs CPython 21.17 ms (1.08x)", after: "Phase 9: 12.62 vs CPython 19.30 ms (1.53x faster)", detail: "PyConfig site_import=0 + zero-.pth fast path straight into sys.path." },
+        { title: "Stripped Binary & Cached spy run", tag: "10.5x smaller binary", good: true, before: "Phase 7: Pure 4,435 KiB, SPY+Pd 765 KiB, no run cache", after: "Phase 9: Pure 421 KiB, SPY+Pd 678 KiB, cached pure run 2.83 ms", detail: "strip=symbols matches stripped Core Rust byte-for-byte (431,080 B)." },
+        { title: "Trade-Off: Warm Single-File Rebuild", tag: "Slower warm build", good: false, before: "Phase 7: ~1.8–1.95 s warm release rebuild", after: "Phase 9: ~3.0–4.3 s warm release rebuild (thin LTO + cgu=1)", detail: "Honest cost of cross-crate inlining and smaller binaries; repeat spy run is cached (2.8–30 ms)." }
+      ],
+      build_and_space: [
+        { id: "core_python", label: "Core Python 3.15", cold: 0, warm: 0, cached: null, bin_kib: 0, deps_mib: 33.9 },
+        { id: "py_pandas_numpy", label: "Python + Pandas + NumPy", cold: 0, warm: 0, cached: null, bin_kib: 0, deps_mib: 149.8 },
+        { id: "py_polars", label: "Python + Polars 2.2", cold: 0, warm: 0, cached: null, bin_kib: 0, deps_mib: 206.8 },
+        { id: "core_rust", label: "Core Rust (-O3 stripped)", cold: 330.3, warm: 330.3, cached: null, bin_kib: 421.0, deps_mib: 0.0 },
+        { id: "spy_pure", label: "SPY (Pure Rust)", cold: 344.5, warm: 344.5, cached: 2.83, bin_kib: 421.0, deps_mib: 0.0 },
+        { id: "spy_ffi", label: "SPY (Embedded CPython)", cold: 16834, warm: 3006.5, cached: null, bin_kib: 455.9, deps_mib: 33.9 },
+        { id: "spy_pandas_numpy", label: "SPY + Pandas/NumPy", cold: 16834, warm: 4301.0, cached: 30.19, bin_kib: 678.2, deps_mib: 149.8 },
+        { id: "spy_polars", label: "SPY + Polars 2.2", cold: 16834, warm: 4088.6, cached: null, bin_kib: 665.2, deps_mib: 206.8 },
+        { id: "rust_polars", label: "Rust + Polars 0.46", cold: 276000, warm: 2650.8, cached: null, bin_kib: 42128.1, deps_mib: 0.0 }
+      ],
+      workloads: {
+        startup: { title: "Cold Process Startup & Library Import", description: "Process launch + top-level import initialization.", checksum: "ok", insight: "SPY (Embedded CPython) boots in 12.62 ms — 1.53x faster than Core Python (19.30 ms). SPY+Polars (230.6 ms) and SPY+Pandas (449.8 ms) start 17–18% faster than venv python CLI at +3.4–3.6 MiB RSS.", results: [
+          { id: "spy_pure", label: "SPY (Pure Rust)", threads: 1, wall: 1.148, comp: null, rss: 2.30 },
+          { id: "core_rust", label: "Core Rust", threads: 1, wall: 1.196, comp: null, rss: 2.23 },
+          { id: "rust_polars", label: "Rust + Polars 0.46", threads: 1, wall: 2.573, comp: null, rss: 6.66 },
+          { id: "spy_ffi", label: "SPY (Embedded CPython)", threads: 1, wall: 12.615, comp: null, rss: 15.03 },
+          { id: "core_python", label: "Core Python 3.15", threads: 1, wall: 19.296, comp: null, rss: 11.99 },
+          { id: "spy_polars", label: "SPY + Polars 2.2", threads: 1, wall: 230.599, comp: null, rss: 52.13 },
+          { id: "py_polars", label: "Python + Polars 2.2", threads: 1, wall: 270.441, comp: null, rss: 48.73 },
+          { id: "spy_pandas_numpy", label: "SPY + Pandas/NumPy", threads: 1, wall: 449.837, comp: null, rss: 77.20 },
+          { id: "py_pandas_numpy", label: "Python + Pandas/NumPy", threads: 1, wall: 529.828, comp: null, rss: 73.65 }
+        ]},
+        lazy_noop: { title: "Lazy Import Fast Path (No-Python Subcommand)", description: "Pure-Rust subcommand on a binary declaring Pandas/Polars imports.", checksum: "ok", insight: "With --lazy, SPY skips Py_Initialize(): 3.95 ms / 7.43 MiB (130.2x faster & 9.9x less RAM than Python+Pandas at 514.2 ms / 73.69 MiB).", results: [
+          { id: "core_rust", label: "Core Rust", threads: 1, wall: 1.137, comp: null, rss: 2.28 },
+          { id: "spy_pd_lazy", label: "SPY + Pandas/NumPy (--lazy)", threads: 1, wall: 3.950, comp: null, rss: 7.43 },
+          { id: "spy_pl_lazy", label: "SPY + Polars (--lazy)", threads: 1, wall: 4.130, comp: null, rss: 7.38 },
+          { id: "core_python", label: "Core Python 3.15", threads: 1, wall: 18.976, comp: null, rss: 12.01 },
+          { id: "spy_polars", label: "SPY + Polars (eager)", threads: 1, wall: 236.343, comp: null, rss: 51.95 },
+          { id: "py_polars", label: "Python + Polars 2.2", threads: 1, wall: 273.547, comp: null, rss: 48.82 },
+          { id: "spy_pandas_numpy", label: "SPY + Pandas/NumPy (eager)", threads: 1, wall: 438.617, comp: null, rss: 77.29 },
+          { id: "py_pandas_numpy", label: "Python + Pandas/NumPy", threads: 1, wall: 514.214, comp: null, rss: 73.69 }
+        ]},
+        etl: { title: "500,000-Row Analytical DataFrame ETL", description: "5-column generation, revenue, filter, 8-group GroupBy, and sort.", checksum: "GROUPS=8 ROWS=330000 TOP_SUM=41487625.00 TOTAL_SUM=302324812.50", insight: "Core Rust (1.84 ms) and SPY Pure (1.83 ms) tie at 2.3 MiB RAM. SPY+Polars (23.4 ms) == Py+Polars (23.2 ms) and SPY+Pandas (81.5 ms) == Py+Pandas (81.3 ms) (~0.2 ms overhead).", results: [
+          { id: "spy_pure", label: "SPY (Pure Rust)", threads: 1, wall: 3.152, comp: 1.831, rss: 2.30 },
+          { id: "core_rust", label: "Core Rust", threads: 1, wall: 3.113, comp: 1.840, rss: 2.28 },
+          { id: "py_polars", label: "Python + Polars 2.2", threads: 1, wall: 299.011, comp: 23.245, rss: 115.54 },
+          { id: "spy_polars", label: "SPY + Polars 2.2", threads: 1, wall: 257.453, comp: 23.395, rss: 118.62 },
+          { id: "rust_polars", label: "Rust + Polars 0.46", threads: 1, wall: 36.211, comp: 33.734, rss: 71.07 },
+          { id: "py_pandas_numpy", label: "Python + Pandas/NumPy", threads: 1, wall: 599.214, comp: 81.251, rss: 139.19 },
+          { id: "spy_pandas_numpy", label: "SPY + Pandas/NumPy", threads: 1, wall: 527.020, comp: 81.491, rss: 141.17 },
+          { id: "core_python", label: "Core Python 3.15", threads: 1, wall: 157.097, comp: 136.851, rss: 12.03 }
+        ]},
+        numeric: { title: "2,000,000-Element Vector Math & Mask Reduction", description: "Float64 affine transform, filter (> 20.0), L2 norm, and mean.", checksum: "COUNT=1378000 NORM=80226.05 MEAN=63.6387", insight: "SSA temp drops shrank SPY+NumPy RAM gap from +18.48 MiB to +1.37 MiB (167.3 vs 166.0 MiB). With --lazy (skipping Pandas), wall drops to 212.4 ms (2.82x faster) & 123.7 MiB RAM.", results: [
+          { id: "core_rust", label: "Core Rust", threads: 1, wall: 7.807, comp: 6.304, rss: 2.14 },
+          { id: "spy_pure", label: "SPY (Pure Rust)", threads: 1, wall: 7.751, comp: 6.305, rss: 2.31 },
+          { id: "spy_polars", label: "SPY + Polars 2.2", threads: 1, wall: 265.832, comp: 28.822, rss: 110.10 },
+          { id: "py_polars", label: "Python + Polars 2.2", threads: 1, wall: 314.287, comp: 28.955, rss: 107.10 },
+          { id: "spy_pandas_numpy", label: "SPY + NumPy (eager)", threads: 1, wall: 526.234, comp: 74.059, rss: 167.32 },
+          { id: "py_pandas_numpy", label: "Python + NumPy (imports pandas)", threads: 1, wall: 599.070, comp: 74.102, rss: 165.95 },
+          { id: "rust_polars", label: "Rust + Polars 0.46", threads: 1, wall: 80.754, comp: 75.070, rss: 74.48 },
+          { id: "spy_pd_lazy", label: "SPY + NumPy (--lazy, skips pandas)", threads: 1, wall: 212.413, comp: 92.698, rss: 123.68 },
+          { id: "core_python", label: "Core Python 3.15", threads: 1, wall: 322.162, comp: 300.541, rss: 12.02 }
+        ]},
+        hybrid: { title: "250,000-Row Custom Iterative Scoring + DataFrame GroupBy", description: "Collatz-style scoring + 16-bucket GroupBy (1-core and 8-core explicitly labeled).", checksum: "BUCKETS=16 MAX_STEPS=323 TOTAL_SCORE=32658452.10", insight: "SPY+Polars 1c hits 33.50 ms (edges Rust+Polars 0.46 at 34.56 ms, 54.0x faster & 10.2 MiB less RAM than Py+Polars). SPY+Pandas 8c hits 15.59 ms (121.7x faster & 16.9 MiB less RAM than Py+Pandas).", results: [
+          { id: "core_rust_par", label: "Core Rust (8c parallel)", threads: 8, wall: 7.752, comp: 6.380, rss: 2.42 },
+          { id: "spy_pd_par", label: "SPY Hybrid + Pandas (8c par)", threads: 8, wall: 458.445, comp: 15.592, rss: 86.63 },
+          { id: "spy_pl_par", label: "SPY Hybrid + Polars (8c par)", threads: 8, wall: 254.401, comp: 15.659, rss: 78.28 },
+          { id: "spy_pure", label: "SPY Pure Rust (1c)", threads: 1, wall: 26.460, comp: 24.812, rss: 2.30 },
+          { id: "core_rust", label: "Core Rust (1c)", threads: 1, wall: 26.723, comp: 24.867, rss: 2.28 },
+          { id: "spy_polars", label: "SPY Hybrid + Polars (1c)", threads: 1, wall: 266.521, comp: 33.498, rss: 77.95 },
+          { id: "rust_polars", label: "Rust + Polars 0.46 (1c)", threads: 1, wall: 37.264, comp: 34.556, rss: 20.80 },
+          { id: "spy_pandas_numpy", label: "SPY Hybrid + Pandas (1c)", threads: 1, wall: 469.270, comp: 37.129, rss: 87.11 },
+          { id: "core_python", label: "Core Python (1c)", threads: 1, wall: 1824.435, comp: 1804.388, rss: 12.03 },
+          { id: "py_polars", label: "Python + Polars 2.2 (1c)", threads: 1, wall: 2086.421, comp: 1808.463, rss: 88.14 },
+          { id: "py_pandas_numpy", label: "Python + Pandas (1c)", threads: 1, wall: 2426.840, comp: 1897.896, rss: 103.52 }
+        ]},
+        ffi_loop: { results: [
+          { id: "core_rust", label: "Core Rust (native f64::sqrt)", wall: 1.300, comp: 0.154, rss: 2.20 },
+          { id: "spy_ffi", label: "SPY (Python math.sqrt, cached)", wall: 18.907, comp: 4.809, rss: 15.00 },
+          { id: "core_python", label: "Core Python (local math.sqrt)", wall: 26.966, comp: 6.988, rss: 12.03 }
+        ]},
+        bulk_xfer: { results: [
+          { id: "core_rust", label: "Core Rust (Vec<f64>)", wall: 9.603, comp: 7.262, rss: 17.43 },
+          { id: "rust_polars", label: "Rust + Polars 0.46", wall: 16.985, comp: 12.950, rss: 30.13 },
+          { id: "py_polars", label: "Python + Polars 2.2", wall: 290.133, comp: 13.861, rss: 75.56 },
+          { id: "spy_pandas_numpy", label: "SPY + NumPy (buf + PyBuffer)", wall: 136.228, comp: 15.890, rss: 47.35 },
+          { id: "py_pandas_numpy", label: "Python + NumPy (imports pandas)", wall: 548.986, comp: 21.082, rss: 97.13 },
+          { id: "spy_polars", label: "SPY + Polars (Arrow C + to_numpy*)", wall: 325.036, comp: 87.120, rss: 89.70 },
+          { id: "core_python", label: "Core Python (list)", wall: 138.924, comp: 100.667, rss: 88.64 }
+        ]}
+      }
+    };
+
+    const state = { tab: "overview", startupMode: "startup", metric: "compute_median_ms", only1c: false, logScale: true, sortKey: "hyb_c", sortAsc: true };
+    const tip = document.getElementById("tooltip");
+    const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const sColor = id => DATA.stacks[id]?.color || "--primary";
+    const fmtMs = v => v == null ? "\u2014" : v >= 10000 ? (v/1000).toFixed(1)+" s" : v >= 1000 ? (v/1000).toFixed(2)+" s" : v >= 100 ? v.toFixed(1)+" ms" : v.toFixed(2)+" ms";
+    const fmtDisk = m => m <= 0 ? "0 MiB" : m < 1 ? (m*1024).toFixed(0)+" KiB" : m.toFixed(1)+" MiB";
+    const showTip = (ev, h) => { tip.innerHTML = h; tip.classList.add("visible"); tip.style.left = Math.min(window.innerWidth-250, ev.clientX+12)+"px"; tip.style.top = Math.min(window.innerHeight-110, ev.clientY+12)+"px"; };
+    const hideTip = () => tip.classList.remove("visible");
+    const ramBadge = r => r <= 5 ? '<span class="tag good">Ultra-Low</span>' : r <= 25 ? '<span class="tag" style="color:var(--primary)">Low</span>' : r < 100 ? '<span class="tag warn">Moderate</span>' : '<span class="tag bad">High RAM</span>';
+    const ratioText = r => r >= 1.05 ? `<span class="good">${r>=10?r.toFixed(1):r.toFixed(2)}&times; faster</span>` : r <= 0.95 ? `<span class="bad">${(1/r)>=10?(1/r).toFixed(1):(1/r).toFixed(2)}&times; slower</span>` : '<span class="muted">~1.0&times;</span>';
+
+    let paretoPts = [];
+    function drawPareto() {
+      const c = document.getElementById("pareto-canvas"), wk = document.getElementById("pareto-workload").value, as = document.getElementById("pareto-axis");
+      const mode = wk === "startup" ? "wall" : as.value; as.disabled = wk === "startup";
+      const dpr = window.devicePixelRatio || 1, W = Math.max(320, Math.floor(c.getBoundingClientRect().width || 620)), H = 340;
+      c.width = W*dpr; c.height = H*dpr; const ctx = c.getContext("2d"); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+      const pL=60,pR=24,pT=22,pB=44,pW=W-pL-pR,pH=H-pT-pB, rows=DATA.workloads[wk].results;
+      const xv = rows.map(r => mode==="compute"&&r.comp!=null?r.comp:r.wall), yv = rows.map(r => r.rss);
+      const miX=Math.floor(Math.log10(Math.max(1,Math.min(...xv)))), maX=Math.ceil(Math.log10(Math.max(10,Math.max(...xv)*1.4)));
+      const miY=Math.floor(Math.log10(Math.max(1,Math.min(...yv)))), maY=Math.ceil(Math.log10(Math.max(10,Math.max(...yv)*1.3)));
+      const mX=v=>pL+((Math.log10(Math.max(0.5,v))-miX)/Math.max(0.5,maX-miX))*pW, mY=v=>pT+pH-((Math.log10(Math.max(0.5,v))-miY)/Math.max(0.5,maY-miY))*pH;
+      ctx.strokeStyle=cssVar("--card-border"); ctx.fillStyle=cssVar("--muted-foreground"); ctx.font="12px system-ui,sans-serif";
+      for(let p=miX;p<=maX;p++){const v=10**p,x=mX(v);ctx.beginPath();ctx.moveTo(x,pT);ctx.lineTo(x,pT+pH);ctx.stroke();ctx.textAlign="center";ctx.fillText(v>=1000?(v/1000)+"s":v+"ms",x,pT+pH+18);}
+      for(let p=miY;p<=maY;p++){const v=10**p,y=mY(v);ctx.beginPath();ctx.moveTo(pL,y);ctx.lineTo(pL+pW,y);ctx.stroke();ctx.textAlign="right";ctx.fillText(v+" MiB",pL-8,y+4);}
+      ctx.fillStyle=cssVar("--success");ctx.textAlign="left";ctx.fillText("\u2199 Faster + Low RAM",pL+8,pT+pH-8);
+      ctx.fillStyle=cssVar("--error");ctx.textAlign="right";ctx.fillText("Slower + High RAM \u2197",pL+pW-8,pT+14);
+      const pts = rows.map((r,i)=>({r,xv:xv[i],yv:yv[i],px:mX(xv[i]),py:mY(yv[i]),col:cssVar(sColor(r.id))}));
+      const fr=[]; let by=Infinity; [...pts].sort((a,b)=>a.xv-b.xv).forEach(p=>{if(p.yv<=by*1.02){fr.push(p);by=Math.min(by,p.yv);}});
+      if(fr.length>=2){ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle=cssVar("--success");ctx.lineWidth=1.5;ctx.beginPath();fr.forEach((p,i)=>i?ctx.lineTo(p.px,p.py):ctx.moveTo(p.px,p.py));ctx.stroke();ctx.restore();}
+      paretoPts=pts; const pl=[];
+      pts.forEach(p=>{
+        ctx.beginPath();ctx.arc(p.px,p.py,7,0,Math.PI*2);ctx.fillStyle=p.col;ctx.fill();ctx.lineWidth=2;ctx.strokeStyle=cssVar("--card");ctx.stroke();
+        const l=DATA.stacks[p.r.id]?.short||p.r.label; ctx.font="600 12px system-ui,sans-serif";
+        let lx=p.px+9, ly=p.py+4; const tw=ctx.measureText(l).width; if(lx+tw>W-6) lx=p.px-9-tw;
+        for(const q of pl) if(Math.abs(lx-q.x)<62&&Math.abs(ly-q.y)<15) ly=q.y-16;
+        pl.push({x:lx,y:ly}); ctx.fillStyle=cssVar("--foreground"); ctx.textAlign="left"; ctx.fillText(l,Math.max(pL+4,lx),Math.max(pT+14,ly));
+      });
+    }
+
+    function renderOverviewRam() {
+      const k = document.getElementById("ram-workload").value, rows = [...DATA.workloads[k].results].sort((a,b)=>b.rss-a.rss), m = Math.max(...rows.map(r=>r.rss));
+      document.getElementById("overview-ram-bars").innerHTML = rows.map(r=>`<div><div class="bhead"><span>${r.label}</span><span class="mono"><strong>${r.rss.toFixed(1)} MiB</strong> ${ramBadge(r.rss)}</span></div><div class="track" style="height:10px;"><div style="width:${Math.max(2,r.rss/m*100).toFixed(1)}%;background:var(${sColor(r.id)})"></div></div></div>`).join("");
+    }
+    function renderDeltas() {
+      document.getElementById("delta-grid").innerHTML = DATA.deltas.map(d=>`<div class="card"><div class="row"><h3>${d.title}</h3><span class="badge ${d.good?'good':'warn'}">${d.tag}</span></div><div class="muted" style="margin-top:6px;">${d.before}</div><div style="font-size:12px;font-weight:700;margin:3px 0;">${d.after}</div><div class="muted" style="padding-top:6px;margin-top:6px;border-top:1px solid var(--card-border);">${d.detail}</div></div>`).join("");
+    }
+    function renderWorkload(tk) {
+      const wk = tk==="startup"?state.startupMode:tk, wl = DATA.workloads[wk], isS = tk==="startup";
+      document.getElementById("wl-title").textContent=wl.title; document.getElementById("wl-desc").textContent=wl.description;
+      document.getElementById("wl-checksum").textContent="Verified: "+wl.checksum; document.getElementById("wl-insight").textContent=wl.insight;
+      const sub = document.getElementById("wl-submode");
+      sub.innerHTML = isS ? `<button class="btn btn-sm" data-sm="startup" data-active="${state.startupMode==='startup'}">Full Import</button><button class="btn btn-sm" data-sm="lazy_noop" data-active="${state.startupMode==='lazy_noop'}">Lazy No-Python Path</button>` : "";
+      sub.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{state.startupMode=b.dataset.sm;renderWorkload("startup");}));
+      document.getElementById("thread-filter-wrap").classList.toggle("hidden", tk!=="hybrid");
+      const cb = document.querySelector('#metric-pills button[data-metric="compute_median_ms"]');
+      cb.disabled = isS; if(isS&&state.metric==="compute_median_ms") state.metric="wall_median_ms";
+      document.querySelectorAll("#metric-pills .pill-btn").forEach(b=>b.dataset.active=(b.dataset.metric===state.metric)?"true":"false");
+      const base = wl.results.find(r=>r.id==="core_python"), baseComp = isS?base.wall:base.comp, baseTime = (isS||state.metric==="wall_median_ms")?base.wall:base.comp;
+      const gV = r => state.metric==="wall_median_ms"?r.wall:state.metric==="compute_median_ms"?r.comp:state.metric==="median_rss_mib"?r.rss:baseComp/(isS?r.wall:r.comp);
+      const rows = wl.results.filter(r=>!(tk==="hybrid"&&state.only1c&&r.threads>1)).sort((a,b)=>state.metric==="speedup"?gV(b)-gV(a):gV(a)-gV(b));
+      document.getElementById("wl-chart-title").textContent = {compute_median_ms:"Compute-Only (ms)",wall_median_ms:"Total Wall (ms)",median_rss_mib:"Peak RSS (MiB)",speedup:"Speedup vs Core Py"}[state.metric];
+      document.getElementById("wl-chart-hint").textContent = state.logScale?"Log scale":"Linear scale";
+      const vs = rows.map(gV), mV = Math.max(...vs,1), mL = Math.log10(mV+1), be = document.getElementById("wl-bars");
+      be.innerHTML = rows.map((r,i)=>{const v=vs[i],p=state.logScale?Math.max(3,Math.log10(v+1)/mL*100):Math.max(2,v/mV*100),d=state.metric==="median_rss_mib"?v.toFixed(2)+" MiB":state.metric==="speedup"?(v>=10?v.toFixed(1):v.toFixed(2))+"&times;":fmtMs(v),rel=baseTime/(isS?r.wall:(state.metric==="wall_median_ms"?r.wall:r.comp));return `<div class="wr" data-i="${i}"><div class="bhead"><span>${i===0?'<strong class="good">#1</strong> ':''}${r.label}</span><span class="mono">${state.metric!=="median_rss_mib"&&state.metric!=="speedup"?ratioText(rel)+' ':''}<strong>${d}</strong></span></div><div class="track"><div style="width:${p.toFixed(1)}%;background:var(${sColor(r.id)})"></div></div></div>`;}).join("");
+      be.querySelectorAll(".wr").forEach(e=>{const r=rows[+e.dataset.i];e.addEventListener("mousemove",ev=>showTip(ev,`<strong>${r.label}</strong><br>Wall: ${fmtMs(r.wall)}<br>${r.comp!=null?'Compute: '+fmtMs(r.comp)+'<br>':''}RAM: ${r.rss.toFixed(2)} MiB`));e.addEventListener("mouseleave",hideTip);});
+      const se = document.getElementById("wl-split-bars");
+      if(isS){document.getElementById("wl-split-title").textContent="Baseline Peak Memory (MiB)";document.getElementById("wl-split-subtitle").textContent="RAM during launch / import.";const mR=Math.max(...rows.map(r=>r.rss));se.innerHTML=rows.map(r=>`<div><div class="bhead"><span>${r.label}</span><span class="mono">${r.rss.toFixed(2)} MiB ${ramBadge(r.rss)}</span></div><div class="track" style="height:10px;"><div style="width:${Math.max(2,r.rss/mR*100).toFixed(1)}%;background:var(${sColor(r.id)})"></div></div></div>`).join("");}
+      else{document.getElementById("wl-split-title").textContent="Wall Split: Compute vs Import";document.getElementById("wl-split-subtitle").textContent="Solid = compute; faded = import overhead.";const bw=[...rows].sort((a,b)=>a.wall-b.wall),mW=Math.max(...bw.map(r=>r.wall));se.innerHTML=bw.map(r=>{const c=r.comp||0,it=Math.max(0,r.wall-c),tp=Math.max(3,r.wall/mW*100),cp=c/r.wall*100;return `<div><div class="bhead"><span>${r.label}</span><span class="mono"><strong>${fmtMs(c)}</strong> + ${fmtMs(it)}</span></div><div class="track" style="height:12px;"><div style="width:${tp.toFixed(1)}%;display:flex;"><div style="width:${cp.toFixed(1)}%;background:var(${sColor(r.id)})"></div><div style="width:${(100-cp).toFixed(1)}%;background:var(--muted-foreground);opacity:0.35"></div></div></div></div>`;}).join("");}
+      document.getElementById("wl-table-body").innerHTML = rows.map(r=>`<tr><td><span class="dot" style="background:var(${sColor(r.id)})"></span>${r.label}</td><td>${fmtMs(r.wall)}</td><td><strong>${fmtMs(r.comp)}</strong></td><td>${ratioText(baseComp/(isS?r.wall:r.comp))}</td><td class="muted">${fmtMs(r.comp!=null?Math.max(0,r.wall-r.comp):r.wall)}</td><td><strong>${r.rss.toFixed(2)} MiB</strong></td><td>${ramBadge(r.rss)}</td></tr>`).join("");
+    }
+    function renderFfi() {
+      const go=(id,rows)=>{const b=rows.find(r=>r.id==="core_python").comp,mL=Math.log10(Math.max(...rows.map(r=>r.comp))+1);document.getElementById(id).innerHTML=rows.map(r=>`<div><div class="bhead"><span>${r.label}</span><span class="mono">${ratioText(b/r.comp)} <strong>${fmtMs(r.comp)}</strong> (${r.rss.toFixed(1)} MiB)</span></div><div class="track"><div style="width:${Math.max(4,Math.log10(r.comp+1)/mL*100).toFixed(1)}%;background:var(${sColor(r.id)})"></div></div></div>`).join("");};
+      go("ffi-bars",DATA.workloads.ffi_loop.results); go("bulk-bars",DATA.workloads.bulk_xfer.results);
+    }
+    function renderSpace() {
+      const its=DATA.build_and_space, mLB=Math.log10(276010);
+      document.getElementById("space-build-bars").innerHTML=[...its].sort((a,b)=>a.cold-b.cold).map(it=>`<div><div class="bhead"><span>${it.label}</span><span class="mono">${it.cold===0?'<strong>0 ms</strong>':`Cold <strong>${fmtMs(it.cold)}</strong>`+(it.warm!==it.cold?` &middot; Warm ${fmtMs(it.warm)}`:'')+(it.cached?` &middot; <span class="good">Run ${it.cached} ms</span>`:'')}</span></div><div class="track"><div style="width:${it.cold>0?Math.max(4,Math.log10(it.cold+10)/mLB*100).toFixed(1):1.5}%;background:var(${sColor(it.id)});opacity:0.35"></div>${it.warm>0?`<div style="position:absolute;left:0;top:0;height:100%;width:${Math.max(3,Math.log10(it.warm+10)/mLB*100).toFixed(1)}%;background:var(${sColor(it.id)})"></div>`:''}</div></div>`).join("");
+      const mD=Math.max(...its.map(it=>it.bin_kib/1024+it.deps_mib));
+      document.getElementById("space-disk-bars").innerHTML=[...its].sort((a,b)=>(a.bin_kib/1024+a.deps_mib)-(b.bin_kib/1024+b.deps_mib)).map(it=>{const bM=it.bin_kib/1024;return `<div><div class="bhead"><span>${it.label}</span><span class="mono"><strong>${(bM+it.deps_mib).toFixed(1)} MiB</strong> (${fmtDisk(bM)} + ${it.deps_mib.toFixed(1)})</span></div><div class="track"><div style="width:${(bM/mD*100).toFixed(2)}%;background:var(${sColor(it.id)})"></div><div style="width:${(it.deps_mib/mD*100).toFixed(2)}%;background:var(--muted-foreground);opacity:0.35"></div></div></div>`;}).join("");
+      const ids=["core_rust","spy_pure","rust_polars","spy_polars","spy_pandas_numpy","py_polars","py_pandas_numpy","core_python"], f=(w,i)=>DATA.workloads[w].results.find(r=>r.id===i);
+      const rows=ids.map(id=>{const b=its.find(x=>x.id===id);return {id,label:DATA.stacks[id].label,startup:f("startup",id).wall,etl_c:f("etl",id).comp,etl_r:f("etl",id).rss,num_c:f("numeric",id).comp,hyb_c:f("hybrid",id).comp,hyb_r:f("hybrid",id).rss,bin_kib:b.bin_kib,deploy:b.bin_kib/1024+b.deps_mib};}).sort((a,b)=>typeof a[state.sortKey]==="string"?(state.sortAsc?a[state.sortKey].localeCompare(b[state.sortKey]):b[state.sortKey].localeCompare(a[state.sortKey])):(state.sortAsc?a[state.sortKey]-b[state.sortKey]:b[state.sortKey]-a[state.sortKey]));
+      const ks=["startup","etl_c","etl_r","num_c","hyb_c","hyb_r","bin_kib","deploy"], best=Object.fromEntries(ks.map(k=>[k,Math.min(...rows.map(r=>r[k]))]));
+      const td=(v,k,fn,ir)=>`<td class="${Math.abs(v-best[k])<0.05?'good':(ir&&v>=100?'bad':'')}">${fn(v)}</td>`;
+      document.getElementById("matrix-table-body").innerHTML=rows.map(r=>`<tr><td><span class="dot" style="background:var(${sColor(r.id)})"></span><strong>${r.label}</strong></td>${td(r.startup,"startup",fmtMs)}${td(r.etl_c,"etl_c",fmtMs)}${td(r.etl_r,"etl_r",v=>v.toFixed(1)+" MiB",1)}${td(r.num_c,"num_c",fmtMs)}${td(r.hyb_c,"hyb_c",fmtMs)}${td(r.hyb_r,"hyb_r",v=>v.toFixed(1)+" MiB",1)}${td(r.bin_kib,"bin_kib",v=>fmtDisk(v/1024))}${td(r.deploy,"deploy",v=>v.toFixed(1)+" MiB")}</tr>`).join("");
+    }
+    function switchTab(t) {
+      state.tab=t; document.querySelectorAll(".tab-btn").forEach(b=>b.dataset.active=(b.dataset.tab===t)?"true":"false");
+      document.getElementById("panel-overview").classList.toggle("hidden",t!=="overview");
+      document.getElementById("panel-delta").classList.toggle("hidden",t!=="delta");
+      const iw=["startup","etl","numeric","hybrid"].includes(t);
+      document.getElementById("panel-workload").classList.toggle("hidden",!iw);
+      document.getElementById("panel-ffi").classList.toggle("hidden",t!=="ffi");
+      document.getElementById("panel-space").classList.toggle("hidden",t!=="space");
+      if(t==="overview"){renderOverviewRam();requestAnimationFrame(drawPareto);} else if(t==="delta") renderDeltas(); else if(iw) renderWorkload(t); else if(t==="ffi") renderFfi(); else renderSpace();
+    }
+    document.getElementById("stack-legend").innerHTML = DATA.legendIds.map(i=>`<span><span class="dot" style="background:var(${DATA.stacks[i].color})"></span>${DATA.stacks[i].short}</span>`).join("");
+    document.querySelectorAll(".tab-btn").forEach(b=>b.addEventListener("click",()=>switchTab(b.dataset.tab)));
+    document.querySelectorAll("#metric-pills .pill-btn").forEach(b=>b.addEventListener("click",()=>{if(!b.disabled){state.metric=b.dataset.metric;renderWorkload(state.tab);}}));
+    document.getElementById("log-scale-toggle").addEventListener("change",e=>{state.logScale=e.target.checked;renderWorkload(state.tab);});
+    document.getElementById("only-1c-toggle").addEventListener("change",e=>{state.only1c=e.target.checked;renderWorkload(state.tab);});
+    document.getElementById("pareto-workload").addEventListener("change",drawPareto);
+    document.getElementById("pareto-axis").addEventListener("change",drawPareto);
+    document.getElementById("ram-workload").addEventListener("change",renderOverviewRam);
+    document.getElementById("theme-toggle").addEventListener("click",()=>{const r=document.documentElement;r.setAttribute("data-theme",r.getAttribute("data-theme")==="dark"?"light":"dark");if(state.tab==="overview")drawPareto();});
+    document.querySelectorAll("#panel-space th[data-sort]").forEach(th=>th.addEventListener("click",()=>{const k=th.dataset.sort;if(state.sortKey===k)state.sortAsc=!state.sortAsc;else{state.sortKey=k;state.sortAsc=true;}document.getElementById("sort-indicator").textContent="Sorted by: "+th.textContent+(state.sortAsc?" (asc)":" (desc)");renderSpace();}));
+    const pc=document.getElementById("pareto-canvas");
+    pc.addEventListener("mousemove",ev=>{const rc=pc.getBoundingClientRect(),mx=ev.clientX-rc.left,my=ev.clientY-rc.top;let h=null,dm=18;for(const p of paretoPts){const d=Math.hypot(p.px-mx,p.py-my);if(d<dm){dm=d;h=p;}}if(h){pc.style.cursor="pointer";showTip(ev,`<strong>${h.r.label}</strong><br>Wall: ${fmtMs(h.r.wall)}<br>${h.r.comp!=null?'Compute: '+fmtMs(h.r.comp)+'<br>':''}RAM: ${h.r.rss.toFixed(2)} MiB`);}else{pc.style.cursor="default";hideTip();}});
+    pc.addEventListener("mouseleave",hideTip);
+    window.addEventListener("resize",()=>{if(state.tab==="overview")drawPareto();});
+    switchTab("overview");
+  </script>
+</body>
+</html>

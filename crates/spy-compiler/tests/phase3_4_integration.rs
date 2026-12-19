@@ -32,6 +32,7 @@ fn phase3_checks_builds_and_runs_python_objects_example() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("python_objects.rs should build");

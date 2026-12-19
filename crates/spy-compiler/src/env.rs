@@ -68,13 +68,54 @@ pub fn inspect_environment() -> EnvironmentReport {
     }
 }
 
-/// Fast-path detection of C compiler and compatible Python installations for build commands.
+/// Fast-path detection of C compiler and compatible Python installations for build commands
+/// without spawning extra `--version` subprocesses for the C compiler.
 pub fn inspect_python_build_environment() -> (Vec<Pyo3CompatibilityReport>, Option<usize>) {
-    let extra_dirs = native_extra_dirs();
-    let c_compiler = find_working_tool(&["gcc", "clang", "cc"], &extra_dirs, &["--version"]);
-    let c_path = c_compiler.as_ref().map(|t| t.path.as_path());
+    let c_compiler = find_c_compiler_path();
     let pythons = discover_python_priority();
-    evaluate_python_reports(&pythons, c_path)
+    evaluate_python_reports(&pythons, c_compiler.as_deref())
+}
+
+/// Locates `rustc` on `PATH` / `CARGO_HOME` / `~/.cargo/bin` without spawning `rustup` or `--version`.
+pub fn find_rustc_path() -> Option<PathBuf> {
+    let extra = rust_extra_dirs();
+    find_tool_path(&["rustc"], &extra)
+}
+
+/// Locates `cargo` on `PATH` / `CARGO_HOME` / `~/.cargo/bin` without spawning `rustup` or `--version`.
+pub fn find_cargo_path() -> Option<PathBuf> {
+    let extra = rust_extra_dirs();
+    find_tool_path(&["cargo"], &extra)
+}
+
+/// Locates a C compiler (`gcc`, `clang`, `cc`) without spawning `--version`.
+pub fn find_c_compiler_path() -> Option<PathBuf> {
+    let extra = native_extra_dirs();
+    find_tool_path(&["gcc", "clang", "cc"], &extra)
+}
+
+fn rust_extra_dirs() -> Vec<PathBuf> {
+    let mut extra_dirs = Vec::new();
+    if let Some(cargo_home) = env::var_os("CARGO_HOME") {
+        extra_dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        extra_dirs.push(PathBuf::from(home).join(".cargo/bin"));
+    }
+    extra_dirs
+}
+
+fn find_tool_path(names: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let dirs = candidate_dirs(extra_dirs);
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if is_regular_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn evaluate_python_reports(

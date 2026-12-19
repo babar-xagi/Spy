@@ -1,19 +1,29 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
+use std::env;
 use std::fmt;
+use std::fs;
 use std::hash::{BuildHasher, Hash};
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::ptr;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
+use pyo3::basic::CompareOp;
+use pyo3::buffer::Element;
 use pyo3::call::PyCallArgs;
 use pyo3::conversion::FromPyObjectOwned;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule, PySet, PySlice, PyTuple};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule, PySet, PySlice, PyString, PyTuple};
 use pyo3::BoundObject;
 
+use crate::buffer::try_extract_vec_buffer;
 use crate::RuntimeError;
 
 /// Convenience result alias for SPY Python runtime operations.
@@ -27,9 +37,470 @@ pub struct RuntimeInfo {
 }
 
 static MODULE_CACHE: OnceLock<Mutex<HashMap<String, Py<PyModule>>>> = OnceLock::new();
+static BAKED_SITE_PACKAGES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static RUNTIME_ENV_INIT: Once = Once::new();
+static PYTHON_READY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Tracks active nested `SpyRuntime::with_gil` / `GilGuard` depth on this OS thread so
+    /// re-entrant calls execute `Python::assume_attached()` with zero C-API overhead.
+    static GIL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
 
 fn cache() -> &'static Mutex<HashMap<String, Py<PyModule>>> {
     MODULE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn baked_site_dirs() -> &'static Mutex<Vec<PathBuf>> {
+    BAKED_SITE_PACKAGES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Returns `true` if `PYTHON_READY` is set without hitting `Once` or C-API on the hot path.
+#[inline(always)]
+fn ensure_python_initialized() {
+    if !PYTHON_READY.load(Ordering::Acquire) {
+        init_python_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_python_slow() {
+    RUNTIME_ENV_INIT.call_once(|| {
+        // When SPY owns CPython initialization, boot via PEP 587 `PyConfig` with `site_import = 0`
+        // (skipping the unused `site.py` / `os` / `_sitebuiltins` import, ~5 ms saved on startup).
+        // Virtualenv `site-packages` are injected immediately below, running `site.addsitedir`
+        // only when a `.pth` file is actually present.
+        let mut initialized_by_spy = false;
+        // SAFETY: `Py_IsInitialized` is safe to query at any time.
+        if unsafe { ffi::Py_IsInitialized() == 0 } {
+            unsafe {
+                let mut config: ffi::PyConfig = std::mem::zeroed();
+                ffi::PyConfig_InitPythonConfig(&mut config);
+                config.site_import = 0;
+                config.user_site_directory = 0;
+                config.parse_argv = 0;
+                let status = ffi::Py_InitializeFromConfig(&config);
+                ffi::PyConfig_Clear(&mut config);
+                if ffi::PyStatus_Exception(status) == 0 {
+                    // Release the initial main-thread GIL so subsequent `Python::attach` matches
+                    // PyO3's detached-by-default contract.
+                    let _ = ffi::PyEval_SaveThread();
+                    initialized_by_spy = true;
+                }
+            }
+        }
+        let _ = initialized_by_spy;
+        Python::initialize();
+        Python::attach(apply_all_site_packages);
+        PYTHON_READY.store(true, Ordering::Release);
+    });
+}
+
+/// Registers additional Python `site-packages` directories (such as a virtualenv detected at
+/// build time) for the embedded CPython interpreter.
+///
+/// Deferred until CPython actually initializes, so `--lazy` binaries on pure-Rust paths never
+/// pay interpreter startup latency or RAM.
+pub fn configure_site_packages(dirs: &[&str]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let mut newly_added = Vec::new();
+    {
+        let mut guard = baked_site_dirs().lock().unwrap_or_else(|e| e.into_inner());
+        for dir in dirs {
+            let path = PathBuf::from(dir);
+            if !guard.contains(&path) {
+                guard.push(path.clone());
+                newly_added.push(path);
+            }
+        }
+    }
+    if PYTHON_READY.load(Ordering::Acquire) && !newly_added.is_empty() {
+        Python::attach(|py| {
+            for path in &newly_added {
+                if path.is_dir() {
+                    add_site_package_dir(py, path);
+                }
+            }
+        });
+    }
+}
+
+fn apply_all_site_packages(py: Python<'_>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(raw) = env::var_os("SPY_SITE_PACKAGES") {
+        for p in env::split_paths(&raw) {
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+
+    let mut env_roots: Vec<PathBuf> = Vec::new();
+    if let Some(venv) = env::var_os("VIRTUAL_ENV") {
+        env_roots.push(PathBuf::from(venv));
+    }
+    if let Some(conda) = env::var_os("CONDA_PREFIX") {
+        env_roots.push(PathBuf::from(conda));
+    }
+    if let Some(pyo3_py) = env::var_os("PYO3_PYTHON") {
+        let p = PathBuf::from(pyo3_py);
+        if let Some(root) = p.parent().and_then(Path::parent)
+            && root.join("pyvenv.cfg").is_file()
+        {
+            env_roots.push(root.to_path_buf());
+        }
+    }
+
+    // Only import `sys` to query `version_info` when an active venv/conda env var is present.
+    if !env_roots.is_empty()
+        && let Some(minor_tag) = detect_embedded_minor_tag(py)
+    {
+        for root in env_roots {
+            for candidate in [
+                root.join("lib")
+                    .join(format!("python{minor_tag}"))
+                    .join("site-packages"),
+                root.join("lib64")
+                    .join(format!("python{minor_tag}"))
+                    .join("site-packages"),
+                root.join("Lib").join("site-packages"),
+            ] {
+                if candidate.is_dir() && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(baked) = BAKED_SITE_PACKAGES.get() {
+        let guard = baked.lock().unwrap_or_else(|e| e.into_inner());
+        for p in guard.iter() {
+            if p.is_dir() && !dirs.contains(p) {
+                dirs.push(p.clone());
+            }
+        }
+    }
+
+    for dir in dirs {
+        add_site_package_dir(py, &dir);
+    }
+}
+
+fn dir_has_pth_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "pth")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_embedded_minor_tag(py: Python<'_>) -> Option<String> {
+    let sys = PyModule::import(py, "sys").ok()?;
+    let vi = sys.getattr("version_info").ok()?;
+    let major: u32 = vi.getattr("major").ok()?.extract().ok()?;
+    let minor: u32 = vi.getattr("minor").ok()?.extract().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn add_site_package_dir(py: Python<'_>, dir: &Path) {
+    let Some(dir_str) = dir.to_str() else {
+        return;
+    };
+    // Fast path: skip importing Python's `site` module (~4.6 ms) when no `.pth` files exist.
+    if dir_has_pth_files(dir)
+        && let Ok(site) = PyModule::import(py, "site")
+    {
+        let _ = site.call_method1("addsitedir", (dir_str,));
+    }
+    // Insert directly into `sys.path` via C-API without importing `sys` by name.
+    // SAFETY: GIL is held; `PySys_GetObject("path")` returns a borrowed reference to the list.
+    unsafe {
+        let sys_path = ffi::PySys_GetObject(c"path".as_ptr());
+        if sys_path.is_null() || ffi::PyList_Check(sys_path) == 0 {
+            return;
+        }
+        let py_dir = PyString::new(py, dir_str);
+        if ffi::PyList_GET_SIZE(sys_path) > 0 {
+            let first = ffi::PyList_GET_ITEM(sys_path, 0);
+            if !first.is_null()
+                && ffi::PyObject_RichCompareBool(first, py_dir.as_ptr(), ffi::Py_EQ) == 1
+            {
+                return;
+            }
+        }
+        let _ = ffi::PyList_Insert(sys_path, 0, py_dir.as_ptr());
+    }
+}
+
+/// RAII guard holding the Python GIL for a lexical scope without breaking Rust `return`,
+/// `break`, `continue`, or `?`.
+///
+/// While a `GilGuard` is live on the current thread, nested [`SpyRuntime::with_gil`] and
+/// [`SpyRuntime::session`] calls skip `PyGILState_Ensure`/`PyGILState_Release` completely
+/// via a thread-local depth counter (`Python::assume_attached()`).
+pub struct GilGuard {
+    state: Option<ffi::PyGILState_STATE>,
+}
+
+impl GilGuard {
+    /// Acquires the GIL (initializing CPython first if needed) for the current scope.
+    #[inline]
+    pub fn acquire() -> Self {
+        let nested = GIL_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur > 0 {
+                d.set(cur + 1);
+                true
+            } else {
+                false
+            }
+        });
+        if nested {
+            return Self { state: None };
+        }
+        ensure_python_initialized();
+        // SAFETY: CPython is initialized and the matching `PyGILState_Release` runs in `Drop`.
+        let state = unsafe { ffi::PyGILState_Ensure() };
+        GIL_DEPTH.with(|d| d.set(1));
+        Self { state: Some(state) }
+    }
+}
+
+impl Drop for GilGuard {
+    #[inline]
+    fn drop(&mut self) {
+        GIL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(state) = self.state.take() {
+            // SAFETY: pairs 1:1 with `PyGILState_Ensure` on the same OS thread.
+            unsafe { ffi::PyGILState_Release(state) };
+        }
+    }
+}
+
+/// Interned Python string cache (zero per-call allocation or hashing after first use).
+pub struct CachedPyStr {
+    cached: PyOnceLock<Py<PyString>>,
+}
+
+impl CachedPyStr {
+    /// Creates an empty compile-time interned string cache slot.
+    pub const fn new() -> Self {
+        Self {
+            cached: PyOnceLock::new(),
+        }
+    }
+
+    /// Returns the interned `Py<PyString>` for `value`, initializing and interning once.
+    #[inline]
+    pub fn get<'a, 'py>(&'a self, py: Python<'py>, value: &str) -> &'a Bound<'py, PyString> {
+        let py_str = self.cached.get_or_init(py, || {
+            let s = PyString::new(py, value);
+            let mut ptr = s.into_ptr();
+            // SAFETY: `ptr` is an owned non-null `PyUnicodeObject` while GIL is held;
+            // `PyUnicode_InternInPlace` consumes/updates it in place.
+            unsafe {
+                ffi::PyUnicode_InternInPlace(&mut ptr);
+                Bound::from_owned_ptr(py, ptr)
+                    .cast_into_unchecked::<PyString>()
+                    .unbind()
+            }
+        });
+        py_str.bind(py)
+    }
+}
+
+impl Default for CachedPyStr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inline lock-free attribute/callable cache for `static LazyPyModule` call sites
+/// (e.g. `math.sqrt`, `np.arange`, `pd.DataFrame`, `pl.col`).
+pub struct CachedPyAttr {
+    cached: PyOnceLock<Py<PyAny>>,
+}
+
+impl CachedPyAttr {
+    /// Creates an empty compile-time inline attribute cache slot.
+    pub const fn new() -> Self {
+        Self {
+            cached: PyOnceLock::new(),
+        }
+    }
+
+    /// Resolves `module.attr_name` once and returns the cached GIL-bound reference thereafter.
+    #[inline]
+    pub fn get<'a, 'py>(
+        &'a self,
+        py: Python<'py>,
+        module: &LazyPyModule,
+        attr_name: &str,
+    ) -> SpyResult<&'a Bound<'py, PyAny>> {
+        let obj = self.cached.get_or_try_init(py, || {
+            let m = module.bind(py)?;
+            let attr = m
+                .getattr(attr_name)
+                .map_err(|err| RuntimeError::from_py_err(py, err))?;
+            Ok::<_, RuntimeError>(attr.unbind())
+        })?;
+        Ok(obj.bind(py))
+    }
+}
+
+impl Default for CachedPyAttr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inline cache for a PEP 590 vectorcall `kwnames` tuple of interned keyword argument strings.
+pub struct CachedPyKwnames {
+    cached: PyOnceLock<Py<PyTuple>>,
+}
+
+impl CachedPyKwnames {
+    /// Creates an empty compile-time keyword-names tuple cache slot.
+    pub const fn new() -> Self {
+        Self {
+            cached: PyOnceLock::new(),
+        }
+    }
+
+    /// Returns the cached tuple of interned keyword names.
+    #[inline]
+    pub fn get<'a, 'py>(&'a self, py: Python<'py>, names: &[&str]) -> &'a Bound<'py, PyTuple> {
+        let tup = self.cached.get_or_init(py, || {
+            // SAFETY: every slot `0..names.len()` is initialized with an owned interned `PyString`.
+            unsafe {
+                let t = ffi::PyTuple_New(names.len() as ffi::Py_ssize_t);
+                assert!(!t.is_null(), "PyTuple_New failed for kwnames");
+                for (i, &name) in names.iter().enumerate() {
+                    let mut p = PyString::new(py, name).into_ptr();
+                    ffi::PyUnicode_InternInPlace(&mut p);
+                    ffi::PyTuple_SET_ITEM(t, i as ffi::Py_ssize_t, p);
+                }
+                Bound::from_owned_ptr(py, t)
+                    .cast_into_unchecked::<PyTuple>()
+                    .unbind()
+            }
+        });
+        tup.bind(py)
+    }
+}
+
+impl Default for CachedPyKwnames {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Strongly typed Python binary operator tag avoiding string dispatch on hot paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpyBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[inline]
+fn vectorcall_callable<'py>(
+    py: Python<'py>,
+    callable_ptr: *mut ffi::PyObject,
+    args: &[Bound<'py, PyAny>],
+    nargs: usize,
+    kwnames_ptr: *mut ffi::PyObject,
+) -> SpyResult<Bound<'py, PyAny>> {
+    const STACK_CAP: usize = 16;
+    let total = args.len();
+    // SAFETY: GIL is held; all `Bound` pointers remain valid for the duration of the call.
+    let res = if total <= STACK_CAP {
+        let mut stack = [ptr::null_mut::<ffi::PyObject>(); STACK_CAP];
+        for (i, a) in args.iter().enumerate() {
+            stack[i] = a.as_ptr();
+        }
+        unsafe { ffi::PyObject_Vectorcall(callable_ptr, stack.as_ptr(), nargs, kwnames_ptr) }
+    } else {
+        let heap: Vec<*mut ffi::PyObject> = args.iter().map(Bound::as_ptr).collect();
+        unsafe { ffi::PyObject_Vectorcall(callable_ptr, heap.as_ptr(), nargs, kwnames_ptr) }
+    };
+    if res.is_null() {
+        Err(RuntimeError::from_py_err(py, PyErr::fetch(py)))
+    } else {
+        Ok(unsafe { Bound::from_owned_ptr(py, res) })
+    }
+}
+
+#[inline]
+fn vectorcall_method<'py>(
+    py: Python<'py>,
+    name_ptr: *mut ffi::PyObject,
+    self_ptr: *mut ffi::PyObject,
+    args: &[Bound<'py, PyAny>],
+    nargs: usize,
+    kwnames_ptr: *mut ffi::PyObject,
+) -> SpyResult<Bound<'py, PyAny>> {
+    const STACK_CAP: usize = 16;
+    let total = args.len() + 1;
+    let nargsf = nargs + 1;
+    // SAFETY: GIL is held; `args_buf[0]` is `self_ptr` and `args_buf[1..]` are borrowed `Bound`s.
+    let res = if total <= STACK_CAP {
+        let mut stack = [ptr::null_mut::<ffi::PyObject>(); STACK_CAP];
+        stack[0] = self_ptr;
+        for (i, a) in args.iter().enumerate() {
+            stack[i + 1] = a.as_ptr();
+        }
+        unsafe { ffi::PyObject_VectorcallMethod(name_ptr, stack.as_ptr(), nargsf, kwnames_ptr) }
+    } else {
+        let mut heap = Vec::with_capacity(total);
+        heap.push(self_ptr);
+        heap.extend(args.iter().map(Bound::as_ptr));
+        unsafe { ffi::PyObject_VectorcallMethod(name_ptr, heap.as_ptr(), nargsf, kwnames_ptr) }
+    };
+    if res.is_null() {
+        Err(RuntimeError::from_py_err(py, PyErr::fetch(py)))
+    } else {
+        Ok(unsafe { Bound::from_owned_ptr(py, res) })
+    }
+}
+
+struct DepthBump;
+impl Drop for DepthBump {
+    #[inline(always)]
+    fn drop(&mut self) {
+        GIL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+struct DepthSuspend(usize);
+impl Drop for DepthSuspend {
+    #[inline(always)]
+    fn drop(&mut self) {
+        GIL_DEPTH.with(|d| d.set(self.0));
+    }
 }
 
 /// Core CPython lifecycle and GIL controller backed by PyO3.
@@ -38,7 +509,7 @@ pub struct SpyRuntime;
 impl SpyRuntime {
     /// Ensures the embedded CPython interpreter is initialized and returns runtime info.
     pub fn initialize() -> SpyResult<RuntimeInfo> {
-        Python::initialize();
+        ensure_python_initialized();
         Self::try_with_gil(|py| {
             let sys = PyModule::import(py, "sys")?;
             let version: String = sys.getattr("version")?.extract()?;
@@ -57,17 +528,47 @@ impl SpyRuntime {
     }
 
     /// Attaches to the Python GIL for the duration of `f`.
-    #[inline]
+    ///
+    /// When the calling thread is already attached via an outer `with_gil`, `session`, or
+    /// [`GilGuard`], this executes `Python::assume_attached()` with zero C-API overhead.
+    #[inline(always)]
     pub fn with_gil<F, R>(f: F) -> R
     where
         F: for<'py> FnOnce(Python<'py>) -> R,
     {
-        Python::initialize();
-        Python::attach(f)
+        let already_attached = GIL_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur > 0 {
+                d.set(cur + 1);
+                true
+            } else {
+                false
+            }
+        });
+        if already_attached {
+            let _bump = DepthBump;
+            // SAFETY: `GIL_DEPTH > 0` guarantees this thread currently owns the GIL.
+            let py = unsafe { Python::assume_attached() };
+            return f(py);
+        }
+        Self::with_gil_outer(f)
+    }
+
+    #[inline]
+    fn with_gil_outer<F, R>(f: F) -> R
+    where
+        F: for<'py> FnOnce(Python<'py>) -> R,
+    {
+        ensure_python_initialized();
+        Python::attach(|py| {
+            GIL_DEPTH.with(|d| d.set(1));
+            let _bump = DepthBump;
+            f(py)
+        })
     }
 
     /// Attaches to the Python GIL and translates any `PyErr` into `RuntimeError`.
-    #[inline]
+    #[inline(always)]
     pub fn try_with_gil<F, R>(f: F) -> SpyResult<R>
     where
         F: for<'py> FnOnce(Python<'py>) -> PyResult<R>,
@@ -76,7 +577,7 @@ impl SpyRuntime {
     }
 
     /// Executes a batched [`SpySession`] holding the GIL once for multiple Python operations.
-    #[inline]
+    #[inline(always)]
     pub fn session<F, R>(f: F) -> SpyResult<R>
     where
         F: for<'py> FnOnce(SpySession<'py>) -> SpyResult<R>,
@@ -91,6 +592,8 @@ impl SpyRuntime {
         F: pyo3::marker::Ungil + FnOnce() -> R,
         R: pyo3::marker::Ungil,
     {
+        let prev = GIL_DEPTH.with(|d| d.replace(0));
+        let _restore = DepthSuspend(prev);
         py.detach(f)
     }
 }
@@ -226,6 +729,28 @@ impl<'py> SpySession<'py> {
             .map_err(|err| RuntimeError::from_py_err(self.py, err))
     }
 
+    /// Constructs a Python `slice(start, stop, step)` object directly via CPython's
+    /// `PySlice_New` (supporting both integers and Pandas `.loc` string/timestamp labels
+    /// with zero `builtins` import or lookup).
+    #[inline]
+    pub fn make_slice(
+        self,
+        start: Option<Bound<'py, PyAny>>,
+        stop: Option<Bound<'py, PyAny>>,
+        step: Option<Bound<'py, PyAny>>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let s_ptr = start.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+        let e_ptr = stop.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+        let st_ptr = step.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+        // SAFETY: GIL is held; `PySlice_New` accepts NULL for omitted `None` bounds.
+        let slice_ptr = unsafe { ffi::PySlice_New(s_ptr, e_ptr, st_ptr) };
+        if slice_ptr.is_null() {
+            Err(RuntimeError::from_py_err(self.py, PyErr::fetch(self.py)))
+        } else {
+            Ok(unsafe { Bound::from_owned_ptr(self.py, slice_ptr) })
+        }
+    }
+
     /// Evaluates Python slice `obj[start:stop:step]`.
     pub fn slice(
         self,
@@ -234,22 +759,7 @@ impl<'py> SpySession<'py> {
         stop: Option<Bound<'py, PyAny>>,
         step: Option<Bound<'py, PyAny>>,
     ) -> SpyResult<Bound<'py, PyAny>> {
-        let extract_opt = |opt: Option<Bound<'py, PyAny>>| -> SpyResult<Option<isize>> {
-            match opt {
-                Some(v) if !v.is_none() => v
-                    .extract::<isize>()
-                    .map(Some)
-                    .map_err(|err| RuntimeError::from_py_err(self.py, err)),
-                _ => Ok(None),
-            }
-        };
-        let slice_obj = PySlice::new_bound_indices(
-            self.py,
-            extract_opt(start)?,
-            extract_opt(stop)?,
-            extract_opt(step)?,
-        )
-        .map_err(|err| RuntimeError::from_py_err(self.py, err))?;
+        let slice_obj = self.make_slice(start, stop, step)?;
         obj.get_item(slice_obj)
             .map_err(|err| RuntimeError::from_py_err(self.py, err))
     }
@@ -335,11 +845,147 @@ impl<'py> SpySession<'py> {
         res.map_err(|err| RuntimeError::from_py_err(self.py, err))
     }
 
-    /// Evaluates Python unary negation (`-obj`).
+    /// Reads attribute `obj.name` using a lock-free interned [`CachedPyStr`] and consumes `obj`
+    /// so dead SSA temporaries are freed immediately.
+    #[inline]
+    pub fn getattr_cached(
+        self,
+        obj: Bound<'py, PyAny>,
+        cache: &CachedPyStr,
+        name: &str,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let py_name = cache.get(self.py, name);
+        // SAFETY: GIL is held; `obj` and `py_name` are valid `PyObject` pointers.
+        let res = unsafe { ffi::PyObject_GetAttr(obj.as_ptr(), py_name.as_ptr()) };
+        drop(obj);
+        if res.is_null() {
+            Err(RuntimeError::from_py_err(self.py, PyErr::fetch(self.py)))
+        } else {
+            Ok(unsafe { Bound::from_owned_ptr(self.py, res) })
+        }
+    }
+
+    /// Reads attribute `module.name` via an inline [`CachedPyAttr`] slot (single atomic load
+    /// after first access).
+    #[inline]
+    pub fn mod_attr_cached(
+        self,
+        cache: &CachedPyAttr,
+        module: &LazyPyModule,
+        name: &str,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        Ok(cache.get(self.py, module, name)?.clone())
+    }
+
+    /// Consumes `obj` and returns `obj[key]`, immediately freeing dead SSA temporaries.
+    #[inline]
+    pub fn get_item_owned(
+        self,
+        obj: Bound<'py, PyAny>,
+        key: Bound<'py, PyAny>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let res = obj
+            .get_item(key)
+            .map_err(|err| RuntimeError::from_py_err(self.py, err));
+        drop(obj);
+        res
+    }
+
+    /// Consumes `obj` and evaluates `obj[start:stop:step]`.
+    #[inline]
+    pub fn slice_owned(
+        self,
+        obj: Bound<'py, PyAny>,
+        start: Option<Bound<'py, PyAny>>,
+        stop: Option<Bound<'py, PyAny>>,
+        step: Option<Bound<'py, PyAny>>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let slice_obj = self.make_slice(start, stop, step)?;
+        let res = obj
+            .get_item(slice_obj)
+            .map_err(|err| RuntimeError::from_py_err(self.py, err));
+        drop(obj);
+        res
+    }
+
+    /// Calls a cached static module callable `module.name(*pos, **kw)` via PEP 590 vectorcall
+    /// (zero `getattr`, zero `PyTuple` allocation, zero `PyDict` allocation).
+    #[inline]
+    pub fn call_mod_cached(
+        self,
+        cache: &CachedPyAttr,
+        module: &LazyPyModule,
+        name: &str,
+        args: &[Bound<'py, PyAny>],
+        nargs: usize,
+        kwnames: Option<(&CachedPyKwnames, &[&str])>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let func = cache.get(self.py, module, name)?;
+        let kw_ptr = match kwnames {
+            Some((kc, names)) => kc.get(self.py, names).as_ptr(),
+            None => ptr::null_mut(),
+        };
+        vectorcall_callable(self.py, func.as_ptr(), args, nargs, kw_ptr)
+    }
+
+    /// Calls `obj.name(*pos, **kw)` via PEP 590 `PyObject_VectorcallMethod` using an interned
+    /// method name and optional cached `kwnames`, consuming `obj` immediately after the call.
+    #[inline]
+    pub fn call_method_cached(
+        self,
+        obj: Bound<'py, PyAny>,
+        name_cache: &CachedPyStr,
+        name: &str,
+        args: &[Bound<'py, PyAny>],
+        nargs: usize,
+        kwnames: Option<(&CachedPyKwnames, &[&str])>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let py_name = name_cache.get(self.py, name);
+        let kw_ptr = match kwnames {
+            Some((kc, names)) => kc.get(self.py, names).as_ptr(),
+            None => ptr::null_mut(),
+        };
+        let res = vectorcall_method(self.py, py_name.as_ptr(), obj.as_ptr(), args, nargs, kw_ptr);
+        drop(obj);
+        res
+    }
+
+    /// Calls `obj(*pos, **kw)` via PEP 590 `PyObject_Vectorcall`, consuming `obj` immediately.
+    #[inline]
+    pub fn call_vec_owned(
+        self,
+        obj: Bound<'py, PyAny>,
+        args: &[Bound<'py, PyAny>],
+        nargs: usize,
+        kwnames: Option<(&CachedPyKwnames, &[&str])>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let kw_ptr = match kwnames {
+            Some((kc, names)) => kc.get(self.py, names).as_ptr(),
+            None => ptr::null_mut(),
+        };
+        let res = vectorcall_callable(self.py, obj.as_ptr(), args, nargs, kw_ptr);
+        drop(obj);
+        res
+    }
+
+    /// Evaluates Python unary negation (`-obj`) via direct C-API `PyNumber_Negative`.
     #[inline]
     pub fn unary_neg(self, obj: &Bound<'py, PyAny>) -> SpyResult<Bound<'py, PyAny>> {
-        obj.call_method0("__neg__")
-            .map_err(|err| RuntimeError::from_py_err(self.py, err))
+        // SAFETY: GIL is held; `obj` is a valid `PyObject`.
+        let res = unsafe { ffi::PyNumber_Negative(obj.as_ptr()) };
+        if res.is_null() {
+            Err(RuntimeError::from_py_err(self.py, PyErr::fetch(self.py)))
+        } else {
+            Ok(unsafe { Bound::from_owned_ptr(self.py, res) })
+        }
+    }
+
+    /// Consuming version of [`Self::unary_neg`] for immediate SSA temporary release.
+    #[inline]
+    pub fn unary_neg_owned(self, obj: Bound<'py, PyAny>) -> SpyResult<Bound<'py, PyAny>> {
+        let res = self.unary_neg(&obj);
+        drop(obj);
+        res
     }
 
     /// Evaluates Python logical negation (`not obj`).
@@ -349,6 +995,118 @@ impl<'py> SpySession<'py> {
             .is_truthy()
             .map_err(|err| RuntimeError::from_py_err(self.py, err))?;
         self.val(&!truthy)
+    }
+
+    /// Consuming version of [`Self::unary_not`].
+    #[inline]
+    pub fn unary_not_owned(self, obj: Bound<'py, PyAny>) -> SpyResult<Bound<'py, PyAny>> {
+        let res = self.unary_not(&obj);
+        drop(obj);
+        res
+    }
+
+    /// Evaluates Python bitwise / boolean-mask inversion (`~obj`) via direct `PyNumber_Invert`.
+    #[inline]
+    pub fn unary_invert(self, obj: &Bound<'py, PyAny>) -> SpyResult<Bound<'py, PyAny>> {
+        // SAFETY: GIL is held; `obj` is a valid `PyObject`.
+        let res = unsafe { ffi::PyNumber_Invert(obj.as_ptr()) };
+        if res.is_null() {
+            Err(RuntimeError::from_py_err(self.py, PyErr::fetch(self.py)))
+        } else {
+            Ok(unsafe { Bound::from_owned_ptr(self.py, res) })
+        }
+    }
+
+    /// Consuming version of [`Self::unary_invert`] for immediate SSA temporary release.
+    #[inline]
+    pub fn unary_invert_owned(self, obj: Bound<'py, PyAny>) -> SpyResult<Bound<'py, PyAny>> {
+        let res = self.unary_invert(&obj);
+        drop(obj);
+        res
+    }
+
+    /// Direct enum-dispatched, consuming binary operator releasing `lhs` and `rhs` immediately
+    /// after execution so large intermediate NumPy/Pandas/Polars arrays are freed right away.
+    #[inline]
+    pub fn binop_op(
+        self,
+        lhs: Bound<'py, PyAny>,
+        op: SpyBinOp,
+        rhs: Bound<'py, PyAny>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let l = lhs.as_ptr();
+        let r = rhs.as_ptr();
+        // SAFETY: GIL is held; `l` and `r` remain valid until `drop(lhs); drop(rhs);` below.
+        let res = unsafe {
+            match op {
+                SpyBinOp::Add => ffi::PyNumber_Add(l, r),
+                SpyBinOp::Sub => ffi::PyNumber_Subtract(l, r),
+                SpyBinOp::Mul => ffi::PyNumber_Multiply(l, r),
+                SpyBinOp::Div => ffi::PyNumber_TrueDivide(l, r),
+                SpyBinOp::Rem => ffi::PyNumber_Remainder(l, r),
+                SpyBinOp::BitAnd => ffi::PyNumber_And(l, r),
+                SpyBinOp::BitOr => ffi::PyNumber_Or(l, r),
+                SpyBinOp::BitXor => ffi::PyNumber_Xor(l, r),
+                SpyBinOp::Eq => ffi::PyObject_RichCompare(l, r, ffi::Py_EQ),
+                SpyBinOp::Ne => ffi::PyObject_RichCompare(l, r, ffi::Py_NE),
+                SpyBinOp::Lt => ffi::PyObject_RichCompare(l, r, ffi::Py_LT),
+                SpyBinOp::Le => ffi::PyObject_RichCompare(l, r, ffi::Py_LE),
+                SpyBinOp::Gt => ffi::PyObject_RichCompare(l, r, ffi::Py_GT),
+                SpyBinOp::Ge => ffi::PyObject_RichCompare(l, r, ffi::Py_GE),
+            }
+        };
+        drop(lhs);
+        drop(rhs);
+        if res.is_null() {
+            Err(RuntimeError::from_py_err(self.py, PyErr::fetch(self.py)))
+        } else {
+            Ok(unsafe { Bound::from_owned_ptr(self.py, res) })
+        }
+    }
+
+    /// Evaluates a Python binary operator (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `==`, `!=`,
+    /// `<`, `<=`, `>`, `>=`), using rich comparisons so Pandas Series and NumPy array boolean
+    /// masks return live mask objects rather than raising ambiguous-truth-value errors.
+    #[inline]
+    pub fn binop(
+        self,
+        lhs: &Bound<'py, PyAny>,
+        op: &str,
+        rhs: &Bound<'py, PyAny>,
+    ) -> SpyResult<Bound<'py, PyAny>> {
+        let res = match op {
+            "+" => lhs.add(rhs),
+            "-" => lhs.sub(rhs),
+            "*" => lhs.mul(rhs),
+            "/" => lhs.div(rhs),
+            "%" => lhs.rem(rhs),
+            "&" => lhs.bitand(rhs),
+            "|" => lhs.bitor(rhs),
+            "^" => lhs.bitxor(rhs),
+            "==" => lhs.rich_compare(rhs, CompareOp::Eq),
+            "!=" => lhs.rich_compare(rhs, CompareOp::Ne),
+            "<" => lhs.rich_compare(rhs, CompareOp::Lt),
+            "<=" => lhs.rich_compare(rhs, CompareOp::Le),
+            ">" => lhs.rich_compare(rhs, CompareOp::Gt),
+            ">=" => lhs.rich_compare(rhs, CompareOp::Ge),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported Python binary operator `{other}`"
+            ))),
+        };
+        res.map_err(|err| RuntimeError::from_py_err(self.py, err))
+    }
+
+    /// Fast bulk extraction into `Vec<T>` via PEP 3118 `PyBuffer<T>` `memcpy` for NumPy arrays,
+    /// `memoryview`, `array.array`, and Pandas/Polars Series, falling back to generic extraction.
+    #[inline]
+    pub fn extract_vec<T>(self, obj: Bound<'py, PyAny>) -> SpyResult<Vec<T>>
+    where
+        T: Element + Copy + Default + for<'a> FromPyObjectOwned<'a>,
+    {
+        if let Some(v) = try_extract_vec_buffer::<T>(&obj) {
+            return Ok(v);
+        }
+        extract_bound_with_context(&obj)
     }
 
     /// Wraps a GIL-bound Python object into an owned [`SpyObject`].
@@ -372,24 +1130,42 @@ fn extract_bound_with_context<'py, R>(obj: &Bound<'py, PyAny>) -> SpyResult<R>
 where
     R: for<'a> FromPyObjectOwned<'a>,
 {
-    obj.extract::<R>().map_err(|err| {
-        let actual_python_type = obj
-            .get_type()
-            .name()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|_| "<unknown>".to_owned());
-        let py_err: PyErr = err.into();
-        let detail = py_err
-            .value(obj.py())
-            .str()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| py_err.to_string());
-        RuntimeError::ConversionError {
-            expected_rust_type: std::any::type_name::<R>().to_owned(),
-            actual_python_type,
-            detail,
+    match obj.extract::<R>() {
+        Ok(val) => Ok(val),
+        Err(first_err) => {
+            // Generic duck-typing fallback for NumPy / Pandas / PyTorch scalars (`.item()`)
+            // and arrays / Series / Index (`.tolist()`) without hardcoding library wrappers.
+            if obj.hasattr("item").unwrap_or(false)
+                && let Ok(scalar) = obj.call_method0("item")
+                && let Ok(val) = scalar.extract::<R>()
+            {
+                return Ok(val);
+            }
+            if obj.hasattr("tolist").unwrap_or(false)
+                && let Ok(list_obj) = obj.call_method0("tolist")
+                && let Ok(val) = list_obj.extract::<R>()
+            {
+                return Ok(val);
+            }
+
+            let actual_python_type = obj
+                .get_type()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_owned());
+            let py_err: PyErr = first_err.into();
+            let detail = py_err
+                .value(obj.py())
+                .str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| py_err.to_string());
+            Err(RuntimeError::ConversionError {
+                expected_rust_type: std::any::type_name::<R>().to_owned(),
+                actual_python_type,
+                detail,
+            })
         }
-    })
+    }
 }
 
 /// Binary byte buffer bridging Rust `Vec<u8>`/`&[u8]` directly to/from Python `bytes`/`bytearray`
@@ -626,13 +1402,26 @@ impl<T: SpyToPy> SpyToPy for Option<T> {
 
 impl<T: SpyToPy> SpyToPy for [T] {
     fn to_spy_py<'py>(&self, py: Python<'py>) -> SpyResult<Bound<'py, PyAny>> {
-        let list = PyList::empty(py);
-        for item in self {
-            let py_item = item.to_spy_py(py)?;
-            list.append(py_item)
-                .map_err(|err| RuntimeError::from_py_err(py, err))?;
+        // Single-allocation pre-sized `PyList_New` + `PyList_SET_ITEM` (steals ownership, zero resize).
+        // SAFETY: GIL is held; on error all previously set slots are cleaned up by `Py_DECREF`.
+        unsafe {
+            let list_ptr = ffi::PyList_New(self.len() as ffi::Py_ssize_t);
+            if list_ptr.is_null() {
+                return Err(RuntimeError::from_py_err(py, PyErr::fetch(py)));
+            }
+            for (idx, item) in self.iter().enumerate() {
+                match item.to_spy_py(py) {
+                    Ok(py_item) => {
+                        ffi::PyList_SET_ITEM(list_ptr, idx as ffi::Py_ssize_t, py_item.into_ptr());
+                    }
+                    Err(err) => {
+                        ffi::Py_DECREF(list_ptr);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(Bound::from_owned_ptr(py, list_ptr))
         }
-        Ok(list.into_any())
     }
 }
 
@@ -2273,8 +3062,7 @@ pub fn import_module(module_name: &str) -> SpyResult<SpyModule> {
 
 /// Imports a Python module directly without consulting or updating the SPY module cache.
 pub fn import_module_uncached(module_name: &str) -> SpyResult<SpyModule> {
-    Python::initialize();
-    Python::attach(|py| match PyModule::import(py, module_name) {
+    SpyRuntime::with_gil(|py| match PyModule::import(py, module_name) {
         Ok(module) => Ok(SpyModule {
             name: module_name.to_owned(),
             inner: module.unbind(),

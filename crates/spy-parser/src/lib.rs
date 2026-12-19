@@ -5,8 +5,8 @@ pub mod parser;
 pub use ast::{
     BindingKind, BlockKind, FunctionAst, LetStmtAst, LineIndex, Location, ParsedProgram,
     Phase4SyntaxNode, ProgramAst, PyAccessOp, PyCallArg, PyDictEntry, PyDictLiteral, PyExpr,
-    PyExprStyle, PyIdentOrigin, PyListLiteral, PyObjectExpr, PythonImport, PythonImportStatement,
-    RustItemKind, Span, StmtAst, TopLevelItem,
+    PyExprStyle, PyIdentOrigin, PyListLiteral, PyObjectExpr, PySubscriptItem, PythonImport,
+    PythonImportStatement, RustItemKind, Span, StmtAst, TopLevelItem,
 };
 pub use lexer::{tokenize, SingleQuoteKind, Token, TokenKind};
 pub use parser::parse_source;
@@ -481,5 +481,72 @@ fn main() {
             }
             other => panic!("expected For block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_phase7_pandas_numpy_binary_ops_unary_tilde_and_multi_axis_subscripts() {
+        let src = r#"
+use python::pandas as pd;
+use python::numpy as np;
+
+fn main() {
+    let df = pd.DataFrame({"A": [1, 2, 3], "B": [4, 5, 6]});
+    df["C"] = df["A"] + df["B"] * 2;
+    let high = df[df["B"] > 4];
+    let band = df[(df["A"] >= 2) & (df["B"] <= 6)];
+    let inv = df[~(df["A"] == 1)];
+    let slice_col = df.loc[0:2, "A"];
+    let cell = df.iloc[1, 1];
+    df.loc[0, "A"] = 99;
+    let mat = np.array([[1, 2], [3, 4]]);
+    let col1 = mat[:, 1];
+    let _ = (high, band, inv, slice_col, cell, col1);
+}
+"#;
+        let program = parse_source(src).expect("Phase 7 Pandas/NumPy syntax should parse cleanly");
+        let main_fn = program
+            .ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TopLevelItem::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+
+        // Check `df["C"] = df["A"] + df["B"] * 2;` parses with `*` tighter than `+`
+        match &main_fn.statements[1] {
+            StmtAst::PythonAssign { value, .. } => match value {
+                PyExpr::Binary { op, right, .. } => {
+                    assert_eq!(op, "+");
+                    assert!(matches!(right.as_ref(), PyExpr::Binary { op, .. } if op == "*"));
+                }
+                other => panic!("expected Binary +, got {other:?}"),
+            },
+            other => panic!("expected PythonAssign, got {other:?}"),
+        }
+
+        // Check `df.loc[0:2, "A"]` parses as MultiIndex with 2 axes (Slice + Index)
+        match &main_fn.statements[5] {
+            StmtAst::Let(l) => match l.init_python.as_ref().unwrap() {
+                PyExpr::ObjectExpr(obj) => match obj.ops.last().unwrap() {
+                    PyAccessOp::MultiIndex { items, .. } => {
+                        assert_eq!(items.len(), 2);
+                        assert!(matches!(items[0], PySubscriptItem::Slice { .. }));
+                        assert!(matches!(items[1], PySubscriptItem::Index(_)));
+                    }
+                    other => panic!("expected MultiIndex, got {other:?}"),
+                },
+                other => panic!("expected ObjectExpr, got {other:?}"),
+            },
+            other => panic!("expected Let, got {other:?}"),
+        }
+
+        // Check `df.loc[0, "A"] = 99;` parses as PythonAssign ending with MultiIndex
+        assert!(matches!(
+            &main_fn.statements[7],
+            StmtAst::PythonAssign { target, .. }
+                if matches!(target.ops.last(), Some(PyAccessOp::MultiIndex { .. }))
+        ));
     }
 }

@@ -43,6 +43,7 @@ fn phase5_checks_builds_and_runs_mixed_app_example() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("examples/mixed_app.rs should build");
@@ -146,6 +147,7 @@ fn main() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("advanced Phase 5 program should compile cleanly");

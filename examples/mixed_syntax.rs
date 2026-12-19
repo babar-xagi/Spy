@@ -37,9 +37,10 @@ fn main() {
     let avg = np.mean([10, 20, 30]);
 
     // Python keyword arguments mixed with Rust variable references
+    // (`.item()` converts NumPy `int64`/`float64` scalars to native JSON-serializable Python scalars)
     let summary = {
-        "max": maximum,
-        "avg": avg,
+        "max": maximum.item(),
+        "avg": avg.item(),
         "native_sum": calculate(100_000_000)
     };
     let encoded = json.dumps(summary, sort_keys=true, indent=2);

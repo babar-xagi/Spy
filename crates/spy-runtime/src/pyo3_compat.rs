@@ -152,7 +152,8 @@ pub fn select_best_report(reports: &[Pyo3CompatibilityReport]) -> Option<&Pyo3Co
         let explicit_env = match r.python.source {
             crate::PythonSource::Pyo3Env => 0u8,
             crate::PythonSource::VirtualEnv | crate::PythonSource::CondaEnv => 1,
-            _ => 2,
+            crate::PythonSource::ProjectVenv => 2,
+            _ => 3,
         };
         (
             r.status,

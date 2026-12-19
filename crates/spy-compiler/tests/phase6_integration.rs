@@ -41,6 +41,7 @@ fn phase6_checks_builds_and_runs_rust_python_interop_example() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("examples/rust_python_interop.rs should build");
@@ -170,6 +171,7 @@ fn main() {
             release: false,
             output: Some(out_bin.clone()),
             edition: None,
+            ..Default::default()
         },
     )
     .expect("Phase 6 end-to-end program should compile cleanly");

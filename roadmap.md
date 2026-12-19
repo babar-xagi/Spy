@@ -376,7 +376,7 @@ fn main() {
 
 **Deliverable:** Rust values can be passed to Python and Python results can be extracted into Rust types.
 
-### **Phase 7 — Python ecosystem compatibility** 🔜 Next
+### **Phase 7 — Python ecosystem compatibility** ✅ Done
 
 Estimated: 2–4 weeks
 
@@ -431,7 +431,7 @@ Tasks:
 
 **Deliverable:** SPY can use popular existing Python libraries without requiring SPY-specific wrappers for every package.
 
-### **Phase 8 — Functions and advanced interoperability**
+### **Phase 8 — Functions and advanced interoperability** 🔜 Next
 
 Estimated: 2–3 weeks
 
